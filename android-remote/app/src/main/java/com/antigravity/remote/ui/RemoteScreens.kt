@@ -147,9 +147,6 @@ import com.antigravity.remote.ui.theme.AppThemeMode
 import com.antigravity.remote.ui.theme.CleanLightPalette
 import com.antigravity.remote.ui.theme.ObsidianDarkPalette
 import com.antigravity.remote.ui.theme.ZenithTheme
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
-import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -170,19 +167,19 @@ private val UserCardShape = RoundedCornerShape(14.dp)
 private val UserHeaderShape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
 private val UserFooterShape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp)
 private val ComposerShape = RoundedCornerShape(16.dp)
-private val DrawerPillShape = RoundedCornerShape(8.dp)
+internal val DrawerPillShape = RoundedCornerShape(8.dp)
 private val ExpandToggleShape = RoundedCornerShape(8.dp)
 private val CopyButtonShape = RoundedCornerShape(6.dp)
-private val CardShape10 = RoundedCornerShape(10.dp)
-private val CardShape12 = RoundedCornerShape(12.dp)
-private val CardShape14 = RoundedCornerShape(14.dp)
+internal val CardShape10 = RoundedCornerShape(10.dp)
+internal val CardShape12 = RoundedCornerShape(12.dp)
+internal val CardShape14 = RoundedCornerShape(14.dp)
 
-private val DarkHairlineBorder = BorderStroke(1.dp, ObsidianDarkPalette.border)
-private val LightHairlineBorder = BorderStroke(1.dp, CleanLightPalette.border)
+internal val DarkHairlineBorder = BorderStroke(1.dp, ObsidianDarkPalette.border)
+internal val LightHairlineBorder = BorderStroke(1.dp, CleanLightPalette.border)
 private val DarkActiveBorder = BorderStroke(1.dp, ObsidianDarkPalette.borderActive)
 private val LightActiveBorder = BorderStroke(1.dp, CleanLightPalette.borderActive)
 
-private val FillMaxWidthModifier = Modifier.fillMaxWidth()
+internal val ScreenFillMaxWidthModifier = Modifier.fillMaxWidth()
 private val ChatContentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
 private val MessageOuterVerticalPadding = Modifier
     .fillMaxWidth()
@@ -359,9 +356,55 @@ private fun expandedBlockContentType(isUser: Boolean, block: RenderedBlock): Str
 fun AntigravityRemoteApp(viewModel: RemoteViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
+    val biometricEnabled by viewModel.biometricEnabled.collectAsStateWithLifecycle()
+    val sessionExpiresAt by viewModel.sessionExpiresAt.collectAsStateWithLifecycle()
+    val agentStatus by viewModel.agentStatus.collectAsStateWithLifecycle()
+    val isStoppingGeneration by viewModel.isStoppingGeneration.collectAsStateWithLifecycle()
+    val gitStatus by viewModel.gitStatus.collectAsStateWithLifecycle()
+    val gitDiff by viewModel.gitDiff.collectAsStateWithLifecycle()
+    val isLoadingGit by viewModel.isLoadingGit.collectAsStateWithLifecycle()
+    val taskHistory by viewModel.taskHistory.collectAsStateWithLifecycle()
+    val sessions by viewModel.sessions.collectAsStateWithLifecycle()
+    val currentSessionId by viewModel.currentSessionId.collectAsStateWithLifecycle()
+    val bridgeLogs by viewModel.bridgeLogs.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val colors = ZenithTheme.colors
+    var showGitSheet by remember { mutableStateOf(false) }
+    var showLogsSheet by remember { mutableStateOf(false) }
+
+    val guardedApprovalAction: (ApprovalAction) -> Unit = remember(biometricEnabled, context) {
+        { action ->
+            BiometricGuard.authenticateIfEnabled(
+                context = context,
+                enabled = biometricEnabled,
+                title = "İşlem Onayı",
+                subtitle = "${action.label} işlemi uygulansın mı?",
+                onAuthorized = { viewModel.triggerApprovalAction(action) },
+                onDenied = { reason ->
+                    viewModel.showSecurityBlockedFeedback("Doğrulama Gerekli", reason)
+                },
+            )
+        }
+    }
+
+    val guardedPermissionModeAction: (String) -> Unit = remember(biometricEnabled, context) {
+        { mode ->
+            BiometricGuard.authenticateIfEnabled(
+                context = context,
+                enabled = biometricEnabled,
+                title = "İzin Modu Değişikliği",
+                subtitle = "Mod \"$mode\" olarak değiştirilsin mi?",
+                onAuthorized = { viewModel.selectPermissionMode(mode) },
+                onDenied = { reason ->
+                    viewModel.showSecurityBlockedFeedback("Doğrulama Gerekli", reason)
+                },
+            )
+        }
+    }
 
     val isRefreshing = when (state.selectedTab) {
         RemoteTab.CHAT -> state.isLoadingMessages || state.isLoadingConversations || state.isSwitchingConversation
@@ -414,8 +457,13 @@ fun AntigravityRemoteApp(viewModel: RemoteViewModel) {
                                 } else {
                                     viewModel.refreshConversations()
                                 }
+                                viewModel.refreshAgentStatus()
+                                viewModel.refreshGitStatus()
                             }
-                            RemoteTab.DISPATCH -> viewModel.refreshWindows()
+                            RemoteTab.DISPATCH -> {
+                                viewModel.refreshWindows()
+                                viewModel.refreshTaskHistory()
+                            }
                             RemoteTab.CONNECTION -> viewModel.testConnectionAndRefresh()
                         }
                     },
@@ -428,72 +476,139 @@ fun AntigravityRemoteApp(viewModel: RemoteViewModel) {
                 )
             },
         ) { innerPadding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                when (state.selectedTab) {
-                    RemoteTab.CHAT -> ChatScreen(
-                        state = state,
-                        chatInputFlow = viewModel.chatInput,
-                        contextItemsFlow = viewModel.contextItems,
-                        attachmentsFlow = viewModel.attachments,
-                        composerStateFlow = viewModel.composerState,
-                        isUpdatingComposerFlow = viewModel.isUpdatingComposer,
-                        workspaceTreeItemsFlow = viewModel.workspaceTreeItems,
-                        isLoadingWorkspaceTreeFlow = viewModel.isLoadingWorkspaceTree,
-                        pendingApprovalFlow = viewModel.pendingApproval,
-                        isExecutingApprovalFlow = viewModel.isExecutingApproval,
-                        onOpenConnection = { viewModel.selectTab(RemoteTab.CONNECTION) },
-                        onSelectConversation = viewModel::selectConversation,
-                        onLoadOlderMessages = viewModel::loadOlderMessages,
-                        onScrollStateChanged = viewModel::onChatScrollStateChanged,
-                        onChatInputChange = viewModel::onChatInputChange,
-                        onSendChatMessage = viewModel::sendChatMessage,
-                        onQuickAction = viewModel::sendQuickAction,
-                        onDismissFeedback = viewModel::clearFeedback,
-                        onApprovalAction = viewModel::triggerApprovalAction,
-                        onRemoveContextItem = viewModel::removeContextItem,
-                        onAddContextItem = viewModel::addContextItem,
-                        onInsertSlashCommand = viewModel::insertSlashCommand,
-                        onSearchWorkspaceTree = viewModel::searchWorkspaceTree,
-                        onSelectModel = viewModel::selectModel,
-                        onSelectPermissionMode = viewModel::selectPermissionMode,
-                        onRefreshComposerState = viewModel::refreshComposerState,
-                        onVoiceResult = viewModel::appendVoiceText,
-                        onAttachLocalUri = viewModel::attachLocalUri,
-                        onRemoveAttachment = viewModel::removeAttachment,
+                if (state.selectedTab == RemoteTab.CHAT &&
+                    state.connectionStatus.kind == ConnectionStateKind.CONNECTED
+                ) {
+                    AgentControlBar(
+                        agentStatus = agentStatus,
+                        gitStatus = gitStatus,
+                        isStopping = isStoppingGeneration,
+                        isPollingReplies = state.isPollingReplies,
+                        onStopGeneration = viewModel::stopGeneration,
+                        onOpenGitDiff = {
+                            showGitSheet = true
+                            viewModel.refreshGitStatus()
+                            viewModel.loadGitDiff(null)
+                        },
+                        onOpenLogs = {
+                            showLogsSheet = true
+                            viewModel.refreshBridgeLogs()
+                        },
                     )
+                }
 
-                    RemoteTab.DISPATCH -> DispatchScreen(
-                        state = state,
-                        onOpenConnection = { viewModel.selectTab(RemoteTab.CONNECTION) },
-                        onRefreshWindows = viewModel::refreshWindows,
-                        onSelectWindow = viewModel::selectWindow,
-                        onSelectProjectChip = viewModel::selectProjectChip,
-                        onProjectNameChange = viewModel::onProjectNameChange,
-                        onInstructionChange = viewModel::onInstructionChange,
-                        onSend = viewModel::sendInstruction,
-                        onDismissFeedback = viewModel::clearFeedback,
-                    )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    when (state.selectedTab) {
+                        RemoteTab.CHAT -> ChatScreen(
+                            state = state,
+                            chatInputFlow = viewModel.chatInput,
+                            contextItemsFlow = viewModel.contextItems,
+                            attachmentsFlow = viewModel.attachments,
+                            composerStateFlow = viewModel.composerState,
+                            isUpdatingComposerFlow = viewModel.isUpdatingComposer,
+                            workspaceTreeItemsFlow = viewModel.workspaceTreeItems,
+                            isLoadingWorkspaceTreeFlow = viewModel.isLoadingWorkspaceTree,
+                            pendingApprovalFlow = viewModel.pendingApproval,
+                            isExecutingApprovalFlow = viewModel.isExecutingApproval,
+                            onOpenConnection = { viewModel.selectTab(RemoteTab.CONNECTION) },
+                            onSelectConversation = viewModel::selectConversation,
+                            onLoadOlderMessages = viewModel::loadOlderMessages,
+                            onScrollStateChanged = viewModel::onChatScrollStateChanged,
+                            onChatInputChange = viewModel::onChatInputChange,
+                            onSendChatMessage = viewModel::sendChatMessage,
+                            onQuickAction = viewModel::sendQuickAction,
+                            onDismissFeedback = viewModel::clearFeedback,
+                            onApprovalAction = guardedApprovalAction,
+                            onRemoveContextItem = viewModel::removeContextItem,
+                            onAddContextItem = viewModel::addContextItem,
+                            onInsertSlashCommand = viewModel::insertSlashCommand,
+                            onSearchWorkspaceTree = viewModel::searchWorkspaceTree,
+                            onSelectModel = viewModel::selectModel,
+                            onSelectPermissionMode = guardedPermissionModeAction,
+                            onRefreshComposerState = viewModel::refreshComposerState,
+                            onVoiceResult = viewModel::appendVoiceText,
+                            onAttachLocalUri = viewModel::attachLocalUri,
+                            onRemoveAttachment = viewModel::removeAttachment,
+                        )
 
-                    RemoteTab.CONNECTION -> ConnectionScreen(
-                        state = state,
-                        themeMode = themeMode,
-                        onSelectThemeMode = viewModel::setThemeMode,
-                        onBaseUrlChange = viewModel::onBaseUrlChange,
-                        onResetDefaultUrl = viewModel::resetDefaultBaseUrl,
-                        onBridgeTokenChange = viewModel::onBridgeTokenChange,
-                        onToggleTokenVisibility = viewModel::toggleTokenVisibility,
-                        onTestConnection = viewModel::testConnectionAndRefresh,
-                        onQrScanned = viewModel::handleQrScanPayload,
-                        onQrScanError = viewModel::onQrScanError,
-                        onDismissQrError = viewModel::clearQrScanError,
-                    )
+                        RemoteTab.DISPATCH -> DispatchScreen(
+                            state = state,
+                            taskHistory = taskHistory,
+                            onOpenConnection = { viewModel.selectTab(RemoteTab.CONNECTION) },
+                            onRefreshWindows = viewModel::refreshWindows,
+                            onRefreshTaskHistory = viewModel::refreshTaskHistory,
+                            onSelectWindow = viewModel::selectWindow,
+                            onSelectProjectChip = viewModel::selectProjectChip,
+                            onProjectNameChange = viewModel::onProjectNameChange,
+                            onInstructionChange = viewModel::onInstructionChange,
+                            onSend = viewModel::sendInstruction,
+                            onDismissFeedback = viewModel::clearFeedback,
+                        )
+
+                        RemoteTab.CONNECTION -> ConnectionScreen(
+                            state = state,
+                            themeMode = themeMode,
+                            isOnline = isOnline,
+                            biometricEnabled = biometricEnabled,
+                            sessionExpiresAt = sessionExpiresAt,
+                            sessions = sessions,
+                            currentSessionId = currentSessionId,
+                            onSelectThemeMode = viewModel::setThemeMode,
+                            onBaseUrlChange = viewModel::onBaseUrlChange,
+                            onResetDefaultUrl = viewModel::resetDefaultBaseUrl,
+                            onBridgeTokenChange = viewModel::onBridgeTokenChange,
+                            onToggleTokenVisibility = viewModel::toggleTokenVisibility,
+                            onTestConnection = viewModel::testConnectionAndRefresh,
+                            onQrScanned = viewModel::handleQrScanPayload,
+                            onQrScanError = viewModel::onQrScanError,
+                            onDismissQrError = viewModel::clearQrScanError,
+                            onSetBiometricEnabled = viewModel::setBiometricEnabled,
+                            onRefreshSessions = viewModel::refreshSessions,
+                            onRevokeSession = viewModel::revokeSession,
+                            onSecurityBlocked = viewModel::showSecurityBlockedFeedback,
+                            onOpenLogs = {
+                                showLogsSheet = true
+                                viewModel.refreshBridgeLogs()
+                            },
+                        )
+                    }
                 }
             }
         }
+    }
+
+    if (showGitSheet) {
+        GitDiffBottomSheet(
+            gitStatus = gitStatus,
+            gitDiff = gitDiff,
+            isLoading = isLoadingGit,
+            onRefresh = {
+                viewModel.refreshGitStatus()
+                viewModel.loadGitDiff(gitDiff?.filePath)
+            },
+            onSelectFileDiff = viewModel::loadGitDiff,
+            onDismiss = {
+                showGitSheet = false
+                viewModel.clearGitDiff()
+            },
+        )
+    }
+
+    if (showLogsSheet) {
+        BridgeLogsBottomSheet(
+            logs = bridgeLogs,
+            onRefresh = viewModel::refreshBridgeLogs,
+            onDismiss = { showLogsSheet = false },
+        )
     }
 }
 
@@ -524,14 +639,17 @@ private fun ZenithTopBar(
     val colors = ZenithTheme.colors
     val dotColor = when (connectionKind) {
         ConnectionStateKind.CONNECTED -> colors.statusConnected
-        ConnectionStateKind.TOKEN_REQUIRED -> colors.statusWarning
-        ConnectionStateKind.ERROR -> colors.statusError
+        ConnectionStateKind.TOKEN_REQUIRED,
+        ConnectionStateKind.EXPIRED_SESSION,
+        ConnectionStateKind.RECONNECTING, -> colors.statusWarning
+        ConnectionStateKind.ERROR,
+        ConnectionStateKind.OFFLINE, -> colors.statusError
         ConnectionStateKind.CHECKING -> colors.textMuted
     }
 
     Surface(
         color = colors.background,
-        modifier = FillMaxWidthModifier,
+        modifier = ScreenFillMaxWidthModifier,
     ) {
         Column(modifier = Modifier.statusBarsPadding()) {
             Row(
@@ -577,7 +695,7 @@ private fun ZenithTopBar(
                         color = colors.textMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = FillMaxWidthModifier
+                        modifier = ScreenFillMaxWidthModifier
                             .clip(RoundedCornerShape(4.dp))
                             .clickable(onClick = onOpenDrawer),
                     )
@@ -588,7 +706,7 @@ private fun ZenithTopBar(
                         color = if (targetWindowTitle != null) colors.textMuted else colors.statusWarning,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = FillMaxWidthModifier
+                        modifier = ScreenFillMaxWidthModifier
                             .clip(RoundedCornerShape(4.dp))
                             .clickable(onClick = onOpenWindows),
                     )
@@ -644,7 +762,7 @@ private fun ZenithBottomBar(
     val colors = ZenithTheme.colors
     Surface(
         color = colors.background,
-        modifier = FillMaxWidthModifier,
+        modifier = ScreenFillMaxWidthModifier,
     ) {
         Column(modifier = Modifier.navigationBarsPadding()) {
             HorizontalDivider(color = colors.border, thickness = 1.dp)
@@ -745,7 +863,7 @@ private fun ConversationDrawerSheet(
                 .padding(horizontal = 12.dp, vertical = 12.dp),
         ) {
             Row(
-                modifier = FillMaxWidthModifier,
+                modifier = ScreenFillMaxWidthModifier,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -798,7 +916,7 @@ private fun ConversationDrawerSheet(
             Spacer(modifier = Modifier.height(10.dp))
 
             Surface(
-                modifier = FillMaxWidthModifier
+                modifier = ScreenFillMaxWidthModifier
                     .clip(CardShape10)
                     .clickable(onClick = onStartNewChat),
                 shape = CardShape10,
@@ -842,7 +960,7 @@ private fun ConversationDrawerSheet(
                     color = colors.errorBg,
                     shape = CardShape10,
                     border = BorderStroke(1.dp, colors.errorBorder),
-                    modifier = FillMaxWidthModifier,
+                    modifier = ScreenFillMaxWidthModifier,
                 ) {
                     Text(
                         text = error,
@@ -889,7 +1007,7 @@ private fun ConversationDrawerSheet(
             Spacer(modifier = Modifier.height(6.dp))
 
             Surface(
-                modifier = FillMaxWidthModifier
+                modifier = ScreenFillMaxWidthModifier
                     .clip(DrawerPillShape)
                     .clickable(onClick = onToggleTheme),
                 shape = DrawerPillShape,
@@ -940,7 +1058,7 @@ private fun ConversationListItem(
     }
 
     Row(
-        modifier = FillMaxWidthModifier
+        modifier = ScreenFillMaxWidthModifier
             .clip(DrawerPillShape)
             .background(if (selected) colors.accentSoft else ColorTransparent)
             .clickable(onClick = onClick)
@@ -968,7 +1086,7 @@ private fun ConversationListItem(
     }
 }
 
-private val ColorTransparent = Color.Transparent
+internal val ColorTransparent = Color.Transparent
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1066,8 +1184,8 @@ private fun ChatScreen(
             .background(colors.background)
             .imePadding(),
     ) {
-        if (state.connectionStatus.kind == ConnectionStateKind.TOKEN_REQUIRED ||
-            state.connectionStatus.kind == ConnectionStateKind.ERROR
+        if (state.connectionStatus.kind != ConnectionStateKind.CONNECTED &&
+            state.connectionStatus.kind != ConnectionStateKind.CHECKING
         ) {
             Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
                 ConnectionWarningBanner(
@@ -1137,7 +1255,7 @@ private fun ChatScreen(
                                         shape = CardShape10,
                                         color = colors.surface,
                                         border = if (colors.isDark) DarkHairlineBorder else LightHairlineBorder,
-                                        modifier = FillMaxWidthModifier,
+                                        modifier = ScreenFillMaxWidthModifier,
                                     ) {
                                         ConversationListItem(
                                             conversation = conv,
@@ -1555,7 +1673,7 @@ private fun ChatInputBar(
     }
 
     Column(
-        modifier = FillMaxWidthModifier.background(colors.background),
+        modifier = ScreenFillMaxWidthModifier.background(colors.background),
     ) {
         Row(
             modifier = QuickActionChipRowPadding.horizontalScroll(horizontalScrollState),
@@ -1639,7 +1757,7 @@ private fun ChatInputBar(
 
         Box(modifier = ComposerContainerPadding) {
             Surface(
-                modifier = FillMaxWidthModifier,
+                modifier = ScreenFillMaxWidthModifier,
                 shape = ComposerShape,
                 color = colors.surfaceElevated,
                 border = border,
@@ -1792,7 +1910,7 @@ private fun ChatInputBar(
                         BasicTextField(
                             value = chatInput,
                             onValueChange = onChatInputChange,
-                            modifier = FillMaxWidthModifier,
+                            modifier = ScreenFillMaxWidthModifier,
                             textStyle = inputTextStyle,
                             cursorBrush = SolidColor(colors.textPrimary),
                             maxLines = 5,
@@ -1800,7 +1918,7 @@ private fun ChatInputBar(
                     }
 
                     Row(
-                        modifier = FillMaxWidthModifier,
+                        modifier = ScreenFillMaxWidthModifier,
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -2195,7 +2313,7 @@ private fun MessageMetadataActionsRow(
     }
 
     Row(
-        modifier = FillMaxWidthModifier,
+        modifier = ScreenFillMaxWidthModifier,
         horizontalArrangement = if (alignEnd) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -2236,7 +2354,7 @@ private fun ExpandCollapseButton(
     val border = if (colors.isDark) DarkHairlineBorder else LightHairlineBorder
 
     Surface(
-        modifier = FillMaxWidthModifier
+        modifier = ScreenFillMaxWidthModifier
             .clip(ExpandToggleShape)
             .clickable(onClick = onClick),
         shape = ExpandToggleShape,
@@ -2405,7 +2523,7 @@ private fun ExpandedUserBlockSlice(
 ) {
     val isDark = ZenithTheme.colors.isDark
     Row(
-        modifier = FillMaxWidthModifier,
+        modifier = ScreenFillMaxWidthModifier,
         horizontalArrangement = Arrangement.End,
     ) {
         Box(
@@ -2478,7 +2596,7 @@ private fun formatRelativeTimestamp(rawIso: String): String {
 }
 
 @Composable
-private fun ConnectionStatusPill(
+internal fun ConnectionStatusPill(
     status: ConnectionStatus,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2490,12 +2608,15 @@ private fun ConnectionStatusPill(
             colors.successBorder,
             colors.successText,
         )
-        ConnectionStateKind.TOKEN_REQUIRED -> Triple(
+        ConnectionStateKind.TOKEN_REQUIRED,
+        ConnectionStateKind.EXPIRED_SESSION,
+        ConnectionStateKind.RECONNECTING, -> Triple(
             colors.warningBg,
             colors.warningBorder,
             colors.warningText,
         )
-        ConnectionStateKind.ERROR -> Triple(
+        ConnectionStateKind.ERROR,
+        ConnectionStateKind.OFFLINE, -> Triple(
             colors.errorBg,
             colors.errorBorder,
             colors.errorText,
@@ -2536,324 +2657,21 @@ private fun ConnectionStatusPill(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DispatchScreen(
-    state: RemoteUiState,
-    onOpenConnection: () -> Unit,
-    onRefreshWindows: () -> Unit,
-    onSelectWindow: (String) -> Unit,
-    onSelectProjectChip: (String) -> Unit,
-    onProjectNameChange: (String) -> Unit,
-    onInstructionChange: (String) -> Unit,
-    onSend: () -> Unit,
-    onDismissFeedback: () -> Unit,
-) {
-    val colors = ZenithTheme.colors
-    val border = if (colors.isDark) DarkHairlineBorder else LightHairlineBorder
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.background)
-            .verticalScroll(rememberScrollState())
-            .imePadding()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        if (state.connectionStatus.kind == ConnectionStateKind.TOKEN_REQUIRED ||
-            state.connectionStatus.kind == ConnectionStateKind.ERROR
-        ) {
-            ConnectionWarningBanner(
-                status = state.connectionStatus,
-                onOpenConnection = onOpenConnection,
-            )
-        }
-
-        // Card 1: Open Windows
-        NeutralCard {
-            Row(
-                modifier = FillMaxWidthModifier,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Açık Pencereler",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.textPrimary,
-                    )
-                    Text(
-                        text = if (state.windows.isNotEmpty()) {
-                            "${state.windows.size} pencere bulundu"
-                        } else {
-                            "Hedef Antigravity penceresi"
-                        },
-                        fontSize = 12.sp,
-                        color = colors.textMuted,
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onRefreshWindows,
-                    enabled = !state.isLoadingWindows,
-                    border = border,
-                    shape = CardShape10,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    if (state.isLoadingWindows) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(15.dp),
-                            strokeWidth = 2.dp,
-                            color = colors.textMuted,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = colors.textPrimary,
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Yenile",
-                        fontSize = 13.sp,
-                        color = colors.textPrimary,
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            if (state.windows.isEmpty()) {
-                Surface(
-                    color = colors.surfaceElevated,
-                    shape = CardShape10,
-                    border = border,
-                    modifier = FillMaxWidthModifier,
-                ) {
-                    Text(
-                        text = state.windowsNotice ?: "Açık Antigravity penceresi bulunamadı.",
-                        color = colors.textMuted,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(12.dp),
-                    )
-                }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    state.windows.forEach { window ->
-                        WindowItemCard(
-                            window = window,
-                            selected = window.id == state.selectedWindowId,
-                            onClick = { onSelectWindow(window.id) },
-                        )
-                    }
-                }
-            }
-        }
-
-        // Card 2: Project & Instruction Dispatch
-        NeutralCard {
-            Text(
-                text = "Talimat Gönder",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.textPrimary,
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            if (state.quickProjectNames.isNotEmpty()) {
-                Text(
-                    text = "Projeler",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.textMuted,
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    state.quickProjectNames.forEach { name ->
-                        val isSelected = state.projectName.trim().equals(name, ignoreCase = true)
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { onSelectProjectChip(name) },
-                            label = {
-                                Text(
-                                    text = name,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = colors.surfaceElevated,
-                                labelColor = colors.textPrimary,
-                                selectedContainerColor = colors.accent,
-                                selectedLabelColor = colors.onAccent,
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = isSelected,
-                                borderColor = colors.border,
-                                selectedBorderColor = colors.accent,
-                            ),
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-            }
-
-            OutlinedTextField(
-                value = state.projectName,
-                onValueChange = onProjectNameChange,
-                modifier = FillMaxWidthModifier,
-                label = { Text("Proje Adı (İsteğe Bağlı)") },
-                placeholder = { Text("örn. gemini-antigravity-mcp") },
-                singleLine = true,
-                colors = neutralTextFieldColors(),
-                shape = CardShape10,
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            OutlinedTextField(
-                value = state.instruction,
-                onValueChange = onInstructionChange,
-                modifier = FillMaxWidthModifier,
-                label = { Text("Talimat") },
-                placeholder = { Text("Kısa talimat yazın veya Gemini promptu yapıştırın...") },
-                minLines = 4,
-                maxLines = 8,
-                colors = neutralTextFieldColors(),
-                shape = CardShape10,
-            )
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            Button(
-                onClick = onSend,
-                enabled = !state.isSending && state.instruction.isNotBlank(),
-                modifier = FillMaxWidthModifier.height(48.dp),
-                shape = CardShape10,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.accent,
-                    contentColor = colors.onAccent,
-                    disabledContainerColor = colors.surfaceElevated,
-                    disabledContentColor = colors.textMuted,
-                ),
-            ) {
-                if (state.isSending) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.onAccent,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Gönderiliyor...", fontWeight = FontWeight.SemiBold)
-                } else {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Pencereye Gönder", fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
-
-        state.feedback?.let { feedback ->
-            FeedbackBanner(
-                feedback = feedback,
-                onDismiss = onDismissFeedback,
-            )
-        }
-    }
-}
-
-@Composable
-private fun WindowItemCard(
-    window: AntigravityWindow,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = ZenithTheme.colors
-    Surface(
-        modifier = FillMaxWidthModifier
-            .clip(CardShape10)
-            .clickable(onClick = onClick),
-        shape = CardShape10,
-        color = if (selected) colors.accentSoft else colors.surfaceElevated,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (selected) colors.borderActive else colors.border,
-        ),
-    ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.DesktopWindows,
-                contentDescription = null,
-                tint = if (selected) colors.textPrimary else colors.textMuted,
-                modifier = Modifier.size(19.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = window.title,
-                    color = colors.textPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val metaParts = buildList {
-                    window.pid?.let { add("PID: $it") }
-                    window.processName?.let { add(it) }
-                    if (window.isActive) add("Etkin")
-                }
-                if (metaParts.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = metaParts.joinToString(" • "),
-                        color = colors.textMuted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            }
-            if (selected) {
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = "Seçili",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(19.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ConnectionWarningBanner(
+internal fun ConnectionWarningBanner(
     status: ConnectionStatus,
     onOpenConnection: () -> Unit,
 ) {
     val colors = ZenithTheme.colors
-    val isToken = status.kind == ConnectionStateKind.TOKEN_REQUIRED
-    val bg = if (isToken) colors.warningBg else colors.errorBg
-    val border = if (isToken) colors.warningBorder else colors.errorBorder
-    val textColor = if (isToken) colors.warningText else colors.errorText
+    val isWarning = status.kind == ConnectionStateKind.TOKEN_REQUIRED ||
+        status.kind == ConnectionStateKind.EXPIRED_SESSION ||
+        status.kind == ConnectionStateKind.RECONNECTING
+    val bg = if (isWarning) colors.warningBg else colors.errorBg
+    val border = if (isWarning) colors.warningBorder else colors.errorBorder
+    val textColor = if (isWarning) colors.warningText else colors.errorText
 
     Surface(
-        modifier = FillMaxWidthModifier
+        modifier = ScreenFillMaxWidthModifier
             .clip(CardShape12)
             .clickable(onClick = onOpenConnection),
         shape = CardShape12,
@@ -2866,7 +2684,7 @@ private fun ConnectionWarningBanner(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Icon(
-                imageVector = if (isToken) Icons.Rounded.WarningAmber else Icons.Rounded.ErrorOutline,
+                imageVector = if (isWarning) Icons.Rounded.WarningAmber else Icons.Rounded.ErrorOutline,
                 contentDescription = null,
                 tint = textColor,
             )
@@ -2896,7 +2714,7 @@ private fun ConnectionWarningBanner(
 }
 
 @Composable
-private fun FeedbackBanner(
+internal fun FeedbackBanner(
     feedback: DispatchFeedback,
     onDismiss: () -> Unit,
 ) {
@@ -2907,14 +2725,14 @@ private fun FeedbackBanner(
     val textColor = if (feedback.isSuccess) colors.successText else colors.errorText
 
     Surface(
-        modifier = FillMaxWidthModifier,
+        modifier = ScreenFillMaxWidthModifier,
         shape = CardShape12,
         color = bg,
         border = BorderStroke(1.dp, border),
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
-                modifier = FillMaxWidthModifier,
+                modifier = ScreenFillMaxWidthModifier,
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -3006,379 +2824,11 @@ private fun FeedbackBanner(
 }
 
 @Composable
-private fun ConnectionScreen(
-    state: RemoteUiState,
-    themeMode: AppThemeMode,
-    onSelectThemeMode: (AppThemeMode) -> Unit,
-    onBaseUrlChange: (String) -> Unit,
-    onResetDefaultUrl: () -> Unit,
-    onBridgeTokenChange: (String) -> Unit,
-    onToggleTokenVisibility: () -> Unit,
-    onTestConnection: () -> Unit,
-    onQrScanned: (String?) -> Unit,
-    onQrScanError: (String) -> Unit,
-    onDismissQrError: () -> Unit,
-) {
-    val context = LocalContext.current
-    val colors = ZenithTheme.colors
-    val border = if (colors.isDark) DarkHairlineBorder else LightHairlineBorder
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.background)
-            .verticalScroll(rememberScrollState())
-            .imePadding()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        NeutralCard {
-            Text(
-                text = "Görünüm",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.textPrimary,
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Arayüz temasını seçin.",
-                fontSize = 13.sp,
-                color = colors.textMuted,
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            ThemeModeSegmentedRow(
-                selectedMode = themeMode,
-                onSelectMode = onSelectThemeMode,
-            )
-        }
-
-        NeutralCard {
-            Text(
-                text = "Sunucu ve Token Ayarları",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.textPrimary,
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "PC'de \"npm run remote\" çalıştırıp QR kod ile veya manuel adresle bağlanın.",
-                fontSize = 13.sp,
-                color = colors.textMuted,
-            )
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            OutlinedButton(
-                onClick = {
-                    onDismissQrError()
-                    val options = GmsBarcodeScannerOptions.Builder()
-                        .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-                        .enableAutoZoom()
-                        .build()
-                    GmsBarcodeScanning.getClient(context, options)
-                        .startScan()
-                        .addOnSuccessListener { barcode ->
-                            onQrScanned(barcode.rawValue)
-                        }
-                        .addOnFailureListener { err ->
-                            onQrScanError(
-                                err.localizedMessage
-                                    ?: "QR tarayıcı başlatılamadı.",
-                            )
-                        }
-                },
-                modifier = FillMaxWidthModifier.height(48.dp),
-                shape = CardShape10,
-                border = border,
-                colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = colors.surfaceElevated,
-                    contentColor = colors.textPrimary,
-                ),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.QrCodeScanner,
-                    contentDescription = null,
-                    modifier = Modifier.size(19.dp),
-                    tint = colors.textPrimary,
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "QR ile Bağlan",
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    color = colors.textPrimary,
-                )
-            }
-
-            state.qrScanError?.let { qrErr ->
-                Spacer(modifier = Modifier.height(10.dp))
-                Surface(
-                    modifier = FillMaxWidthModifier,
-                    shape = CardShape10,
-                    color = colors.errorBg,
-                    border = BorderStroke(1.dp, colors.errorBorder),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ErrorOutline,
-                            contentDescription = null,
-                            tint = colors.errorText,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = qrErr,
-                            color = colors.errorText,
-                            fontSize = 12.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(
-                            onClick = onDismissQrError,
-                            modifier = Modifier.size(24.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Kapat",
-                                tint = colors.errorText,
-                                modifier = Modifier.size(15.dp),
-                            )
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            OutlinedTextField(
-                value = state.baseUrl,
-                onValueChange = onBaseUrlChange,
-                modifier = FillMaxWidthModifier,
-                label = { Text("Sunucu Adresi (URL)") },
-                placeholder = { Text(SettingsStorage.PLACEHOLDER_BASE_URL) },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                colors = neutralTextFieldColors(),
-                shape = CardShape10,
-            )
-
-            if (state.baseUrl.isNotBlank()) {
-                TextButton(
-                    onClick = onResetDefaultUrl,
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = "Adresi temizle",
-                        fontSize = 12.sp,
-                        color = colors.textMuted,
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            OutlinedTextField(
-                value = state.bridgeToken,
-                onValueChange = onBridgeTokenChange,
-                modifier = FillMaxWidthModifier,
-                label = { Text("Köprü Tokeni") },
-                placeholder = { Text("BRIDGE_AUTH_TOKEN değeri") },
-                singleLine = true,
-                visualTransformation = if (state.showToken) {
-                    VisualTransformation.None
-                } else {
-                    PasswordVisualTransformation()
-                },
-                trailingIcon = {
-                    IconButton(onClick = onToggleTokenVisibility) {
-                        Icon(
-                            imageVector = if (state.showToken) {
-                                Icons.Rounded.VisibilityOff
-                            } else {
-                                Icons.Rounded.Visibility
-                            },
-                            contentDescription = if (state.showToken) "Gizle" else "Göster",
-                            tint = colors.textMuted,
-                        )
-                    }
-                },
-                colors = neutralTextFieldColors(),
-                shape = CardShape10,
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Cihazda yerel olarak saklanır; x-bridge-token ve Bearer başlığı ile gönderilir.",
-                fontSize = 12.sp,
-                color = colors.textMuted,
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Button(
-                onClick = onTestConnection,
-                enabled = !state.isTestingConnection,
-                modifier = FillMaxWidthModifier.height(48.dp),
-                shape = CardShape10,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.accent,
-                    contentColor = colors.onAccent,
-                ),
-            ) {
-                if (state.isTestingConnection) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.onAccent,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Test Ediliyor...", fontWeight = FontWeight.SemiBold)
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Bağlantıyı Test Et", fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
-
-        NeutralCard {
-            Row(
-                modifier = FillMaxWidthModifier,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Bağlantı Durumu",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary,
-                )
-                ConnectionStatusPill(
-                    status = state.connectionStatus,
-                    onClick = onTestConnection,
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            state.connectionStatus.detail?.let { detail ->
-                Text(
-                    text = detail,
-                    fontSize = 13.sp,
-                    color = colors.textMuted,
-                )
-            }
-
-            state.connectionStatus.workspacePath?.let { path ->
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = "Çalışma Dizini",
-                    fontSize = 12.sp,
-                    color = colors.textMuted,
-                )
-                Text(
-                    text = path,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = colors.textPrimary,
-                )
-            }
-
-            if (state.connectionStatus.kind == ConnectionStateKind.CONNECTED) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Bulunan Proje Sayısı: ${state.quickProjectNames.size}",
-                    fontSize = 12.sp,
-                    color = colors.textMuted,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ThemeModeSegmentedRow(
-    selectedMode: AppThemeMode,
-    onSelectMode: (AppThemeMode) -> Unit,
-) {
-    val colors = ZenithTheme.colors
-    val border = if (colors.isDark) DarkHairlineBorder else LightHairlineBorder
-
-    Surface(
-        modifier = FillMaxWidthModifier,
-        shape = CardShape10,
-        color = colors.surfaceElevated,
-        border = border,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            ThemeOptionChip(
-                label = "Koyu",
-                selected = selectedMode == AppThemeMode.DARK,
-                onClick = { onSelectMode(AppThemeMode.DARK) },
-                modifier = Modifier.weight(1f),
-            )
-            ThemeOptionChip(
-                label = "Açık",
-                selected = selectedMode == AppThemeMode.LIGHT,
-                onClick = { onSelectMode(AppThemeMode.LIGHT) },
-                modifier = Modifier.weight(1f),
-            )
-            ThemeOptionChip(
-                label = "Sistem",
-                selected = selectedMode == AppThemeMode.SYSTEM,
-                onClick = { onSelectMode(AppThemeMode.SYSTEM) },
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ThemeOptionChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = ZenithTheme.colors
-    Surface(
-        modifier = modifier
-            .clip(DrawerPillShape)
-            .clickable(onClick = onClick),
-        shape = DrawerPillShape,
-        color = if (selected) colors.accent else ColorTransparent,
-    ) {
-        Box(
-            modifier = Modifier.padding(vertical = 8.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = label,
-                color = if (selected) colors.onAccent else colors.textMuted,
-                fontSize = 13.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            )
-        }
-    }
-}
-
-@Composable
-private fun NeutralCard(content: @Composable () -> Unit) {
+internal fun NeutralCard(content: @Composable () -> Unit) {
     val colors = ZenithTheme.colors
     val border = if (colors.isDark) DarkHairlineBorder else LightHairlineBorder
     Surface(
-        modifier = FillMaxWidthModifier,
+        modifier = ScreenFillMaxWidthModifier,
         shape = CardShape14,
         color = colors.surface,
         border = border,
@@ -3390,7 +2840,7 @@ private fun NeutralCard(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun neutralTextFieldColors() = with(ZenithTheme.colors) {
+internal fun neutralTextFieldColors() = with(ZenithTheme.colors) {
     OutlinedTextFieldDefaults.colors(
         focusedTextColor = textPrimary,
         unfocusedTextColor = textPrimary,

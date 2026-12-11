@@ -1,6 +1,7 @@
 package com.antigravity.remote.data
 
 import android.net.Uri
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -14,6 +15,7 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -35,20 +37,17 @@ class BridgeApiClient {
         .writeTimeout(45, TimeUnit.SECONDS)
         .build()
 
-    fun normalizeBaseUrl(raw: String): String? {
-        val trimmed = raw.trim().trimEnd('/')
-        if (trimmed.isEmpty()) return null
-        val withScheme = if (
-            trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
-        ) {
-            trimmed
-        } else {
-            "http://$trimmed"
-        }
-        val parsed = withScheme.toHttpUrlOrNull() ?: return null
-        return parsed.toString().trimEnd('/')
-    }
+    // Never retry non-idempotent / sensitive commands on unknown connection outcome.
+    private val mutationClient = client.newBuilder()
+        .retryOnConnectionFailure(false)
+        .build()
+
+    private val uploadMutationClient = uploadClient.newBuilder()
+        .retryOnConnectionFailure(false)
+        .build()
+
+    fun normalizeBaseUrl(raw: String): String? =
+        ConnectionReliability.normalizeAndValidateUrl(raw)
 
     suspend fun checkHealth(baseUrl: String, token: String): ConnectionStatus =
         withContext(Dispatchers.IO) {
@@ -56,7 +55,7 @@ class BridgeApiClient {
                 ?: return@withContext ConnectionStatus(
                     kind = ConnectionStateKind.ERROR,
                     label = "Bağlantı hatası",
-                    detail = "Geçerli bir sunucu adresi girin (örn. ${SettingsStorage.PLACEHOLDER_BASE_URL}).",
+                    detail = "Geçerli bir HTTPS veya yerel sunucu adresi girin (örn. ${SettingsStorage.PLACEHOLDER_BASE_URL}).",
                 )
 
             val request = Request.Builder()
@@ -65,20 +64,44 @@ class BridgeApiClient {
                 .applyAuthHeaders(token)
                 .build()
 
+            val startedNs = System.nanoTime()
             try {
                 client.newCall(request).execute().use { response ->
+                    val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
                     val bodyText = response.body?.string().orEmpty()
                     when {
-                        response.code == 401 -> ConnectionStatus(
-                            kind = ConnectionStateKind.TOKEN_REQUIRED,
-                            label = "Token gerekli",
-                            detail = "Köprü sunucusu geçerli bir token istiyor (401).",
+                        response.code == 401 -> {
+                            val json = parseJsonObject(bodyText)
+                            val code = json.optNonNullString("code")
+                            if (code == "TOKEN_EXPIRED" || code == "SESSION_REVOKED") {
+                                ConnectionStatus(
+                                    kind = ConnectionStateKind.EXPIRED_SESSION,
+                                    label = "Oturum süresi doldu",
+                                    detail = "Güvenlik nedeniyle oturum sonlandı. PC'de QR okutarak yeniden bağlanın.",
+                                    latencyMs = latencyMs,
+                                )
+                            } else {
+                                ConnectionStatus(
+                                    kind = ConnectionStateKind.TOKEN_REQUIRED,
+                                    label = "Token gerekli",
+                                    detail = "Köprü sunucusu geçerli bir token istiyor (401).",
+                                    latencyMs = latencyMs,
+                                )
+                            }
+                        }
+
+                        response.code == 429 -> ConnectionStatus(
+                            kind = ConnectionStateKind.ERROR,
+                            label = "Çok fazla deneme (429)",
+                            detail = extractServerError(bodyText) ?: "Geçici hız sınırı uygulandı.",
+                            latencyMs = latencyMs,
                         )
 
                         !response.isSuccessful -> ConnectionStatus(
                             kind = ConnectionStateKind.ERROR,
                             label = "Bağlantı hatası",
                             detail = "Sunucu HTTP ${response.code} döndürdü.",
+                            latencyMs = latencyMs,
                         )
 
                         else -> {
@@ -88,9 +111,10 @@ class BridgeApiClient {
                             ConnectionStatus(
                                 kind = ConnectionStateKind.CONNECTED,
                                 label = "Bağlandı",
-                                detail = "Köprü sunucusu erişilebilir durumda.",
+                                detail = "Köprü sunucusu erişilebilir durumda (${latencyMs} ms).",
                                 workspacePath = workspacePath,
                                 healthProjects = healthProjects,
+                                latencyMs = latencyMs,
                             )
                         }
                     }
@@ -184,11 +208,12 @@ class BridgeApiClient {
         val request = Request.Builder()
             .url("$normalizedUrl/uploads")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .applyAuthHeaders(token)
             .build()
 
         try {
-            uploadClient.newCall(request).execute().use { response ->
+            uploadMutationClient.newCall(request).execute().use { response ->
                 val bodyText = response.body?.string().orEmpty()
                 when {
                     response.code == 401 -> UploadResult.Unauthorized
@@ -293,12 +318,13 @@ class BridgeApiClient {
         val dispatchRequest = Request.Builder()
             .url("$normalizedUrl/windows/dispatch")
             .post(dispatchPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .applyAuthHeaders(token)
             .build()
 
         var shouldFallbackToTasks = false
         try {
-            client.newCall(dispatchRequest).execute().use { response ->
+            mutationClient.newCall(dispatchRequest).execute().use { response ->
                 val bodyText = response.body?.string().orEmpty()
                 when {
                     response.code == 401 -> return@withContext DispatchResult.Unauthorized
@@ -835,11 +861,12 @@ class BridgeApiClient {
         val request = Request.Builder()
             .url("$normalizedUrl/windows/approval-action")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .applyAuthHeaders(token)
             .build()
 
         try {
-            client.newCall(request).execute().use { response ->
+            mutationClient.newCall(request).execute().use { response ->
                 val bodyText = response.body?.string().orEmpty()
                 when {
                     response.code == 401 -> ApprovalActionResult.Unauthorized
@@ -927,6 +954,7 @@ class BridgeApiClient {
     suspend fun exchangePairCode(
         baseUrl: String,
         pairCode: String,
+        deviceId: String? = null,
     ): PairExchangeResult = withContext(Dispatchers.IO) {
         val cleanCode = pairCode.trim()
         if (cleanCode.isEmpty()) {
@@ -934,10 +962,12 @@ class BridgeApiClient {
         }
 
         val normalizedUrl = normalizeBaseUrl(baseUrl)
-            ?: return@withContext PairExchangeResult.Error("Geçersiz sunucu adresi.")
+            ?: return@withContext PairExchangeResult.Error("Geçersiz veya güvensiz sunucu adresi.")
 
         val payload = JSONObject().apply {
             put("pairCode", cleanCode)
+            put("deviceName", "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(80))
+            deviceId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("deviceId", it) }
         }
 
         val request = Request.Builder()
@@ -946,7 +976,7 @@ class BridgeApiClient {
             .build()
 
         try {
-            client.newCall(request).execute().use { response ->
+            mutationClient.newCall(request).execute().use { response ->
                 val bodyText = response.body?.string().orEmpty()
                 when {
                     response.code == 429 -> {
@@ -969,10 +999,17 @@ class BridgeApiClient {
                         val json = parseJsonObject(bodyText)
                         val token = json.optNonNullString("token")
                         val expiresAt = json.optNonNullString("expiresAt")
+                        val sessionId = json.optNonNullString("sessionId")
+                        val returnedDeviceId = json.optNonNullString("deviceId")
                         if (token == null) {
                             PairExchangeResult.Error("Sunucu geçersiz oturum anahtarı döndürdü.")
                         } else {
-                            PairExchangeResult.Success(token = token, expiresAt = expiresAt)
+                            PairExchangeResult.Success(
+                                token = token,
+                                expiresAt = expiresAt,
+                                sessionId = sessionId,
+                                deviceId = returnedDeviceId,
+                            )
                         }
                     }
                 }
@@ -1187,6 +1224,401 @@ class BridgeApiClient {
         is ConnectException -> "Sunucuya bağlanılamadı. Köprü sunucusunun çalıştığını ve port 3847'nin açık olduğunu doğrulayın."
         is UnknownHostException -> "Sunucu adresi çözümlenemedi. IP adresini kontrol edin."
         else -> error.message?.takeIf { it.isNotBlank() } ?: "Ağ hatası oluştu."
+    }
+
+    suspend fun fetchAgentStatus(
+        baseUrl: String,
+        token: String,
+        processId: Int? = null,
+    ): AgentStatusResult = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeBaseUrl(baseUrl)
+            ?: return@withContext AgentStatusResult.Error("Geçersiz sunucu adresi.")
+        val query = if (processId != null && processId > 0) "?processId=$processId" else ""
+        val request = Request.Builder()
+            .url("$normalizedUrl/agent/status$query")
+            .get()
+            .applyAuthHeaders(token)
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                when {
+                    response.code == 401 -> AgentStatusResult.Unauthorized
+                    !response.isSuccessful -> AgentStatusResult.Error(
+                        extractServerError(bodyText) ?: "Ajan durumu alınamadı (HTTP ${response.code}).",
+                    )
+
+                    else -> {
+                        val json = parseJsonObject(bodyText) ?: JSONObject()
+                        val latest = json.optJSONObject("latestTask")
+                        AgentStatusResult.Success(
+                            AgentActivityStatus(
+                                state = json.optString("state", "idle"),
+                                stateLabel = json.optString("stateLabel", "Hazır"),
+                                workspaceName = json.optString("workspaceName", ""),
+                                branch = json.optNonNullString("branch"),
+                                changedFileCount = json.optInt("changedFileCount", 0),
+                                activeConversationTitle = json.optNonNullString("activeConversationTitle"),
+                                latestTaskTitle = latest.optNonNullString("title"),
+                                latestTaskStatus = latest.optNonNullString("status"),
+                                checkedAt = json.optNonNullString("checkedAt"),
+                            ),
+                        )
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            AgentStatusResult.Error(formatNetworkError(e))
+        }
+    }
+
+    suspend fun stopGeneration(
+        baseUrl: String,
+        token: String,
+        processId: Int? = null,
+    ): StopGenerationResult = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeBaseUrl(baseUrl)
+            ?: return@withContext StopGenerationResult.Error("Geçersiz sunucu adresi.")
+        val payload = JSONObject().apply {
+            if (processId != null && processId > 0) put("processId", processId)
+        }
+        val request = Request.Builder()
+            .url("$normalizedUrl/windows/stop")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .applyAuthHeaders(token)
+            .build()
+        try {
+            mutationClient.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                when {
+                    response.code == 401 -> StopGenerationResult.Unauthorized
+                    !response.isSuccessful && response.code != 409 -> StopGenerationResult.Error(
+                        extractServerError(bodyText) ?: "Durdurma komutu başarısız (HTTP ${response.code}).",
+                    )
+
+                    else -> {
+                        val json = parseJsonObject(bodyText)
+                        StopGenerationResult.Success(
+                            ok = json?.optBoolean("ok", response.isSuccessful) ?: response.isSuccessful,
+                            clickedLabel = json.optNonNullString("clickedLabel"),
+                            error = json.optNonNullString("error"),
+                        )
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            StopGenerationResult.Error(formatNetworkError(e))
+        }
+    }
+
+    suspend fun fetchGitStatus(
+        baseUrl: String,
+        token: String,
+    ): GitStatusResult = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeBaseUrl(baseUrl)
+            ?: return@withContext GitStatusResult.Error("Geçersiz sunucu adresi.")
+        val request = Request.Builder()
+            .url("$normalizedUrl/workspace/git-status")
+            .get()
+            .applyAuthHeaders(token)
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                when {
+                    response.code == 401 -> GitStatusResult.Unauthorized
+                    !response.isSuccessful -> GitStatusResult.Error(
+                        extractServerError(bodyText) ?: "Git durumu alınamadı (HTTP ${response.code}).",
+                    )
+
+                    else -> {
+                        val json = parseJsonObject(bodyText) ?: JSONObject()
+                        val filesArr = json.optJSONArray("changedFiles")
+                        val files = buildList {
+                            if (filesArr != null) {
+                                for (i in 0 until filesArr.length()) {
+                                    val obj = filesArr.optJSONObject(i) ?: continue
+                                    val p = obj.optString("path", "").trim()
+                                    if (p.isNotEmpty()) {
+                                        add(ChangedFileItem(path = p, status = obj.optString("status", "M")))
+                                    }
+                                }
+                            }
+                        }
+                        GitStatusResult.Success(
+                            GitStatusInfo(
+                                isGitRepo = json.optBoolean("isGitRepo", false),
+                                workspaceName = json.optString("workspaceName", ""),
+                                branch = json.optNonNullString("branch"),
+                                changedFiles = files,
+                                stagedCount = json.optInt("stagedCount", 0),
+                                unstagedCount = json.optInt("unstagedCount", 0),
+                                untrackedCount = json.optInt("untrackedCount", 0),
+                            ),
+                        )
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            GitStatusResult.Error(formatNetworkError(e))
+        }
+    }
+
+    suspend fun fetchGitDiff(
+        baseUrl: String,
+        token: String,
+        filePath: String? = null,
+    ): GitDiffResult = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeBaseUrl(baseUrl)
+            ?: return@withContext GitDiffResult.Error("Geçersiz sunucu adresi.")
+        val query = if (!filePath.isNullOrBlank()) "?path=${Uri.encode(filePath.trim())}" else ""
+        val request = Request.Builder()
+            .url("$normalizedUrl/workspace/git-diff$query")
+            .get()
+            .applyAuthHeaders(token)
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                when {
+                    response.code == 401 -> GitDiffResult.Unauthorized
+                    !response.isSuccessful -> GitDiffResult.Error(
+                        extractServerError(bodyText) ?: "Git diff alınamadı (HTTP ${response.code}).",
+                    )
+
+                    else -> {
+                        val json = parseJsonObject(bodyText) ?: JSONObject()
+                        GitDiffResult.Success(
+                            GitDiffInfo(
+                                isGitRepo = json.optBoolean("isGitRepo", false),
+                                filePath = json.optNonNullString("filePath"),
+                                diff = json.optString("diff", ""),
+                                truncated = json.optBoolean("truncated", false),
+                            ),
+                        )
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            GitDiffResult.Error(formatNetworkError(e))
+        }
+    }
+
+    suspend fun fetchTaskHistory(
+        baseUrl: String,
+        token: String,
+        limit: Int = 30,
+    ): TaskHistoryResult = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeBaseUrl(baseUrl)
+            ?: return@withContext TaskHistoryResult.Error("Geçersiz sunucu adresi.")
+        val request = Request.Builder()
+            .url("$normalizedUrl/tasks?limit=$limit")
+            .get()
+            .applyAuthHeaders(token)
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                when {
+                    response.code == 401 -> TaskHistoryResult.Unauthorized
+                    !response.isSuccessful -> TaskHistoryResult.Error(
+                        extractServerError(bodyText) ?: "Görev geçmişi alınamadı (HTTP ${response.code}).",
+                    )
+
+                    else -> {
+                        val json = parseJsonObject(bodyText) ?: JSONObject()
+                        val arr = json.optJSONArray("tasks")
+                        val list = buildList {
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val obj = arr.optJSONObject(i) ?: continue
+                                    val id = obj.optString("id", "").trim()
+                                    val title = obj.optString("title", "").trim()
+                                    if (id.isNotEmpty() && title.isNotEmpty()) {
+                                        add(
+                                            TaskHistoryItem(
+                                                id = id,
+                                                status = obj.optString("status", "pending"),
+                                                projectName = obj.optString("projectName", ""),
+                                                title = title,
+                                                createdAt = obj.optString("createdAt", ""),
+                                                completedAt = obj.optNonNullString("completedAt"),
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        TaskHistoryResult.Success(list)
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            TaskHistoryResult.Error(formatNetworkError(e))
+        }
+    }
+
+    suspend fun fetchSessions(
+        baseUrl: String,
+        token: String,
+    ): SessionsResult = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeBaseUrl(baseUrl)
+            ?: return@withContext SessionsResult.Error("Geçersiz sunucu adresi.")
+        val request = Request.Builder()
+            .url("$normalizedUrl/auth/sessions")
+            .get()
+            .applyAuthHeaders(token)
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                when {
+                    response.code == 401 -> SessionsResult.Unauthorized
+                    !response.isSuccessful -> SessionsResult.Error(
+                        extractServerError(bodyText) ?: "Oturum listesi alınamadı (HTTP ${response.code}).",
+                    )
+
+                    else -> {
+                        val json = parseJsonObject(bodyText) ?: JSONObject()
+                        val arr = json.optJSONArray("sessions")
+                        val list = buildList {
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val obj = arr.optJSONObject(i) ?: continue
+                                    val id = obj.optString("id", "").trim()
+                                    if (id.isNotEmpty()) {
+                                        add(
+                                            DeviceSessionInfo(
+                                                id = id,
+                                                deviceId = obj.optString("deviceId", ""),
+                                                deviceName = obj.optString("deviceName", "Cihaz"),
+                                                createdAt = obj.optString("createdAt", ""),
+                                                expiresAt = obj.optString("expiresAt", ""),
+                                                lastUsedAt = obj.optString("lastUsedAt", ""),
+                                                status = obj.optString("status", "active"),
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        SessionsResult.Success(
+                            sessions = list,
+                            currentSessionId = json.optNonNullString("currentSessionId"),
+                        )
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            SessionsResult.Error(formatNetworkError(e))
+        }
+    }
+
+    suspend fun revokeSession(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+    ): SessionsResult = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeBaseUrl(baseUrl)
+            ?: return@withContext SessionsResult.Error("Geçersiz sunucu adresi.")
+        val encoded = Uri.encode(sessionId.trim())
+        val request = Request.Builder()
+            .url("$normalizedUrl/auth/sessions/$encoded/revoke")
+            .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+            .applyAuthHeaders(token)
+            .build()
+        try {
+            mutationClient.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                when {
+                    response.code == 401 -> SessionsResult.Unauthorized
+                    !response.isSuccessful -> SessionsResult.Error(
+                        extractServerError(bodyText) ?: "Oturum iptal edilemedi (HTTP ${response.code}).",
+                    )
+
+                    else -> {
+                        val json = parseJsonObject(bodyText) ?: JSONObject()
+                        val arr = json.optJSONArray("sessions")
+                        val list = buildList {
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val obj = arr.optJSONObject(i) ?: continue
+                                    val id = obj.optString("id", "").trim()
+                                    if (id.isNotEmpty()) {
+                                        add(
+                                            DeviceSessionInfo(
+                                                id = id,
+                                                deviceId = obj.optString("deviceId", ""),
+                                                deviceName = obj.optString("deviceName", "Cihaz"),
+                                                createdAt = obj.optString("createdAt", ""),
+                                                expiresAt = obj.optString("expiresAt", ""),
+                                                lastUsedAt = obj.optString("lastUsedAt", ""),
+                                                status = obj.optString("status", "active"),
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        SessionsResult.Success(sessions = list)
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            SessionsResult.Error(formatNetworkError(e))
+        }
+    }
+
+    suspend fun fetchBridgeLogs(
+        baseUrl: String,
+        token: String,
+        limit: Int = 60,
+    ): BridgeLogsResult = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeBaseUrl(baseUrl)
+            ?: return@withContext BridgeLogsResult.Error("Geçersiz sunucu adresi.")
+        val request = Request.Builder()
+            .url("$normalizedUrl/logs?limit=$limit")
+            .get()
+            .applyAuthHeaders(token)
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                when {
+                    response.code == 401 -> BridgeLogsResult.Unauthorized
+                    !response.isSuccessful -> BridgeLogsResult.Error(
+                        extractServerError(bodyText) ?: "Kayıtlar alınamadı (HTTP ${response.code}).",
+                    )
+
+                    else -> {
+                        val json = parseJsonObject(bodyText) ?: JSONObject()
+                        val arr = json.optJSONArray("entries")
+                        val entries = buildList {
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val obj = arr.optJSONObject(i) ?: continue
+                                    add(
+                                        AuditLogEntry(
+                                            id = obj.optInt("id", i),
+                                            timestamp = obj.optString("timestamp", ""),
+                                            event = obj.optString("event", ""),
+                                            ip = obj.optString("ip", ""),
+                                            method = obj.optNonNullString("method"),
+                                            path = obj.optNonNullString("path"),
+                                            status = if (obj.has("status") && !obj.isNull("status")) obj.optInt("status") else null,
+                                            detail = obj.optNonNullString("detail"),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                        BridgeLogsResult.Success(entries)
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            BridgeLogsResult.Error(formatNetworkError(e))
+        }
     }
 
     companion object {

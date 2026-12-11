@@ -4,6 +4,7 @@ import { unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { serializeUiaTask } from "./uia-queue.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1273,7 +1274,8 @@ export async function dispatchToAntigravityWindow(
     attachmentCount: attachments.length,
   });
 
-  try {
+  return serializeUiaTask("dispatch-window", async () => {
+    try {
     const { stdout, stderr } = await runPowerShellScriptFile(DISPATCH_WINDOW_SCRIPT, {
       label: "dispatch",
       timeout: attachments.length > 0 ? 25_000 : 18_000,
@@ -1357,13 +1359,14 @@ export async function dispatchToAntigravityWindow(
     if (typeof err.stderr === "string" && err.stderr.trim()) {
       console.error("[bridge] PowerShell stderr:", err.stderr.trim());
     }
-    return {
-      dispatchedToWindow: false,
-      focusedWindow: null,
-      executionFailed: true,
-      error: message,
-    };
-  }
+      return {
+        dispatchedToWindow: false,
+        focusedWindow: null,
+        executionFailed: true,
+        error: message,
+      };
+    }
+  }, attachments.length > 0 ? 28_000 : 22_000);
 }
 
 /**
@@ -1402,7 +1405,8 @@ export async function switchAntigravityConversation(
     keyword: keyword || null,
   });
 
-  try {
+  return serializeUiaTask("switch-conversation", async () => {
+    try {
     const { stdout, stderr } = await runPowerShellScriptFile(SWITCH_CONVERSATION_SCRIPT, {
       label: "switch-conv",
       timeout: 15_000,
@@ -1477,13 +1481,14 @@ export async function switchAntigravityConversation(
     if (typeof err.stderr === "string" && err.stderr.trim()) {
       console.error("[bridge] PowerShell stderr:", err.stderr.trim());
     }
-    return {
-      ok: false,
-      activeWindowTitle: sanitizeWindowTitle(target.windowTitle),
-      switched: false,
-      keyword: keyword || undefined,
-      executionFailed: true,
-      error: message,
-    };
-  }
+      return {
+        ok: false,
+        activeWindowTitle: sanitizeWindowTitle(target.windowTitle),
+        switched: false,
+        keyword: keyword || undefined,
+        executionFailed: true,
+        error: message,
+      };
+    }
+  }, 18_000);
 }

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 
@@ -496,4 +496,67 @@ export async function completeTask(
     jsonPath: completedJsonPath,
     mdPath: completedMdPath,
   };
+}
+
+/**
+ * Lists recent task records from pending and completed queues sorted by createdAt descending.
+ */
+export async function listTaskHistory(
+  config: RuntimeConfig,
+  limit = 30,
+): Promise<TaskRecord[]> {
+  const safeLimit = Math.max(1, Math.min(100, limit));
+  const candidates: Array<{ workspacePath: string; queueDir: string }> = [
+    { workspacePath: config.defaultWorkspacePath, queueDir: config.defaultQueueDir },
+  ];
+
+  for (const mappedWorkspace of Object.values(config.projectsMap)) {
+    const resolvedQueueDir = resolveQueueDir(config, mappedWorkspace);
+    if (!candidates.some((c) => c.queueDir === resolvedQueueDir)) {
+      candidates.push({ workspacePath: mappedWorkspace, queueDir: resolvedQueueDir });
+    }
+  }
+
+  const records: TaskRecord[] = [];
+  for (const { queueDir } of candidates) {
+    for (const status of ["pending", "completed"] as const) {
+      const folder = path.join(queueDir, status);
+      let files: string[];
+      try {
+        files = await readdir(folder);
+      } catch {
+        continue;
+      }
+
+      for (const file of files) {
+        if (!file.endsWith(".json")) continue;
+        try {
+          const raw = await readFile(path.join(folder, file), "utf8");
+          const parsed = JSON.parse(raw) as Partial<TaskRecord>;
+          if (parsed && typeof parsed.id === "string" && typeof parsed.title === "string") {
+            records.push({
+              id: parsed.id,
+              status: parsed.status === "completed" ? "completed" : status,
+              projectName: parsed.projectName || "workspace",
+              title: parsed.title,
+              prompt: parsed.prompt || "",
+              priority:
+                parsed.priority === "high" || parsed.priority === "low"
+                  ? parsed.priority
+                  : "normal",
+              workspacePath: parsed.workspacePath || config.defaultWorkspacePath,
+              createdAt: parsed.createdAt || new Date(0).toISOString(),
+              ...(parsed.completedAt ? { completedAt: parsed.completedAt } : {}),
+              ...(parsed.notes ? { notes: parsed.notes } : {}),
+            });
+          }
+        } catch {
+          // Skip malformed task files
+        }
+      }
+    }
+  }
+
+  records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return records.slice(0, safeLimit);
 }

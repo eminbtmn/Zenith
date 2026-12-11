@@ -5,29 +5,44 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.antigravity.remote.data.AgentActivityStatus
+import com.antigravity.remote.data.AgentStatusResult
 import com.antigravity.remote.data.AntigravityWindow
 import com.antigravity.remote.data.ApprovalAction
 import com.antigravity.remote.data.ApprovalActionResult
 import com.antigravity.remote.data.AttachmentMediaHelper
+import com.antigravity.remote.data.AuditLogEntry
 import com.antigravity.remote.data.BridgeApiClient
+import com.antigravity.remote.data.BridgeLogsResult
 import com.antigravity.remote.data.BridgeProject
 import com.antigravity.remote.data.ChatMessage
 import com.antigravity.remote.data.ComposerState
 import com.antigravity.remote.data.ComposerStateResult
 import com.antigravity.remote.data.ComposerUpdateResult
+import com.antigravity.remote.data.ConnectionReliability
 import com.antigravity.remote.data.ConnectionStateKind
 import com.antigravity.remote.data.ConnectionStatus
 import com.antigravity.remote.data.ConversationMessagesResult
 import com.antigravity.remote.data.ConversationSummary
 import com.antigravity.remote.data.ConversationsResult
+import com.antigravity.remote.data.DeviceSessionInfo
 import com.antigravity.remote.data.DispatchResult
+import com.antigravity.remote.data.GitDiffInfo
+import com.antigravity.remote.data.GitDiffResult
+import com.antigravity.remote.data.GitStatusInfo
+import com.antigravity.remote.data.GitStatusResult
+import com.antigravity.remote.data.NetworkMonitor
 import com.antigravity.remote.data.PairExchangeResult
 import com.antigravity.remote.data.PendingApproval
 import com.antigravity.remote.data.PendingApprovalResult
 import com.antigravity.remote.data.PendingAttachmentChip
 import com.antigravity.remote.data.ProjectsResult
+import com.antigravity.remote.data.SessionsResult
 import com.antigravity.remote.data.SettingsStorage
+import com.antigravity.remote.data.StopGenerationResult
 import com.antigravity.remote.data.SwitchConversationResult
+import com.antigravity.remote.data.TaskHistoryItem
+import com.antigravity.remote.data.TaskHistoryResult
 import com.antigravity.remote.data.UploadResult
 import com.antigravity.remote.data.WindowsResult
 import com.antigravity.remote.data.WorkspaceTreeItem
@@ -133,6 +148,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     private val storage = SettingsStorage(application)
     private val api = BridgeApiClient()
+    private val notifications = ZenithNotifications(application)
+    private val networkMonitor = NetworkMonitor(application)
     private var pollingJob: Job? = null
     private var switchConversationJob: Job? = null
     private var messagesFetchJob: Job? = null
@@ -141,6 +158,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     private var themeReRenderJob: Job? = null
     private var approvalWatcherJob: Job? = null
     private var workspaceSearchJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var wasConnectedPreviously: Boolean = false
+    private var lastNotifiedApprovalTitle: String? = null
+    private var lastKnownAgentState: String = "idle"
 
     private val conversationCache = object : LinkedHashMap<String, CachedConversation>(12, 0.75f, true) {
         override fun removeEldestEntry(
@@ -192,11 +214,76 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _isChatScrolling = MutableStateFlow(false)
 
+    val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
+
+    private val _biometricEnabled = MutableStateFlow(storage.biometricEnabled)
+    val biometricEnabled: StateFlow<Boolean> = _biometricEnabled.asStateFlow()
+
+    private val _sessionExpiresAt = MutableStateFlow(storage.sessionExpiresAt)
+    val sessionExpiresAt: StateFlow<String> = _sessionExpiresAt.asStateFlow()
+
+    private val _agentStatus = MutableStateFlow(AgentActivityStatus())
+    val agentStatus: StateFlow<AgentActivityStatus> = _agentStatus.asStateFlow()
+
+    private val _isStoppingGeneration = MutableStateFlow(false)
+    val isStoppingGeneration: StateFlow<Boolean> = _isStoppingGeneration.asStateFlow()
+
+    private val _gitStatus = MutableStateFlow(GitStatusInfo())
+    val gitStatus: StateFlow<GitStatusInfo> = _gitStatus.asStateFlow()
+
+    private val _gitDiff = MutableStateFlow<GitDiffInfo?>(null)
+    val gitDiff: StateFlow<GitDiffInfo?> = _gitDiff.asStateFlow()
+
+    private val _isLoadingGit = MutableStateFlow(false)
+    val isLoadingGit: StateFlow<Boolean> = _isLoadingGit.asStateFlow()
+
+    private val _taskHistory = MutableStateFlow<List<TaskHistoryItem>>(emptyList())
+    val taskHistory: StateFlow<List<TaskHistoryItem>> = _taskHistory.asStateFlow()
+
+    private val _sessions = MutableStateFlow<List<DeviceSessionInfo>>(emptyList())
+    val sessions: StateFlow<List<DeviceSessionInfo>> = _sessions.asStateFlow()
+
+    private val _currentSessionId = MutableStateFlow<String?>(null)
+    val currentSessionId: StateFlow<String?> = _currentSessionId.asStateFlow()
+
+    private val _bridgeLogs = MutableStateFlow<List<AuditLogEntry>>(emptyList())
+    val bridgeLogs: StateFlow<List<AuditLogEntry>> = _bridgeLogs.asStateFlow()
+
     init {
+        networkMonitor.start {
+            viewModelScope.launch {
+                val kind = _uiState.value.connectionStatus.kind
+                if (kind == ConnectionStateKind.OFFLINE ||
+                    kind == ConnectionStateKind.ERROR ||
+                    kind == ConnectionStateKind.RECONNECTING
+                ) {
+                    testConnectionAndRefresh(silent = true)
+                }
+            }
+        }
+        viewModelScope.launch {
+            networkMonitor.isOnline.collect { online ->
+                if (!online) {
+                    reconnectJob?.cancel()
+                    _uiState.update {
+                        it.copy(
+                            isTestingConnection = false,
+                            connectionStatus = ConnectionStatus(
+                                kind = ConnectionStateKind.OFFLINE,
+                                label = "Çevrimdışı",
+                                detail = "Ağ bağlantısı yok. Bağlantı geldiğinde otomatik devam edilecek.",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
         testConnectionAndRefresh()
+        startHeartbeatLoop()
     }
 
     override fun onCleared() {
+        networkMonitor.stop()
         pollingJob?.cancel()
         switchConversationJob?.cancel()
         messagesFetchJob?.cancel()
@@ -205,6 +292,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         themeReRenderJob?.cancel()
         approvalWatcherJob?.cancel()
         workspaceSearchJob?.cancel()
+        heartbeatJob?.cancel()
+        reconnectJob?.cancel()
         super.onCleared()
     }
 
@@ -367,9 +456,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 viewModelScope.launch {
-                    when (val result = api.exchangePairCode(cleanUrl, cleanPairCode)) {
+                    when (val result = api.exchangePairCode(cleanUrl, cleanPairCode, deviceId = storage.deviceId)) {
                         is PairExchangeResult.Success -> {
                             storage.bridgeToken = result.token
+                            storage.sessionExpiresAt = result.expiresAt.orEmpty()
+                            _sessionExpiresAt.value = result.expiresAt.orEmpty()
                             _uiState.update {
                                 it.copy(
                                     bridgeToken = result.token,
@@ -422,18 +513,38 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun testConnectionAndRefresh() {
+        testConnectionAndRefresh(silent = false)
+    }
+
+    private fun testConnectionAndRefresh(silent: Boolean) {
         viewModelScope.launch {
+            if (!networkMonitor.isOnline.value) {
+                _uiState.update {
+                    it.copy(
+                        isTestingConnection = false,
+                        connectionStatus = ConnectionStatus(
+                            kind = ConnectionStateKind.OFFLINE,
+                            label = "Çevrimdışı",
+                            detail = "İnternet veya yerel ağ bağlantısı bekleniyor.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+
             val currentUrl = _uiState.value.baseUrl
             val currentToken = _uiState.value.bridgeToken
 
-            _uiState.update {
-                it.copy(
-                    isTestingConnection = true,
-                    connectionStatus = ConnectionStatus(
-                        kind = ConnectionStateKind.CHECKING,
-                        label = "Kontrol ediliyor",
-                    ),
-                )
+            if (!silent) {
+                _uiState.update {
+                    it.copy(
+                        isTestingConnection = true,
+                        connectionStatus = ConnectionStatus(
+                            kind = ConnectionStateKind.CHECKING,
+                            label = "Kontrol ediliyor",
+                        ),
+                    )
+                }
             }
 
             val health = api.checkHealth(currentUrl, currentToken)
@@ -448,18 +559,158 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
-            if (health.kind == ConnectionStateKind.CONNECTED) {
-                val windowsDeferred = async { loadWindowsInternal(currentUrl, currentToken) }
-                val projectsDeferred = async { loadProjectsInternal(currentUrl, currentToken) }
-                val composerDeferred = async { loadComposerStateInternal(currentUrl, currentToken) }
-                val conversationsDeferred = async {
-                    loadConversationsInternal(currentUrl, currentToken, silent = false)
+            when (health.kind) {
+                ConnectionStateKind.CONNECTED -> {
+                    reconnectJob?.cancel()
+                    wasConnectedPreviously = true
+                    val windowsDeferred = async { loadWindowsInternal(currentUrl, currentToken) }
+                    val projectsDeferred = async { loadProjectsInternal(currentUrl, currentToken) }
+                    val composerDeferred = async { loadComposerStateInternal(currentUrl, currentToken) }
+                    val conversationsDeferred = async {
+                        loadConversationsInternal(currentUrl, currentToken, silent = silent)
+                    }
+                    val agentDeferred = async { refreshAgentStatusInternal(currentUrl, currentToken) }
+                    val gitDeferred = async { refreshGitStatusInternal(currentUrl, currentToken) }
+                    val historyDeferred = async { refreshTaskHistoryInternal(currentUrl, currentToken) }
+                    windowsDeferred.await()
+                    projectsDeferred.await()
+                    composerDeferred.await()
+                    conversationsDeferred.await()
+                    agentDeferred.await()
+                    gitDeferred.await()
+                    historyDeferred.await()
+                    startApprovalWatcher()
                 }
-                windowsDeferred.await()
-                projectsDeferred.await()
-                composerDeferred.await()
-                conversationsDeferred.await()
-                startApprovalWatcher()
+
+                ConnectionStateKind.EXPIRED_SESSION -> {
+                    reconnectJob?.cancel()
+                    if (wasConnectedPreviously) {
+                        notifications.notifyConnectionError(
+                            "Oturum Süresi Doldu",
+                            "Yeniden bağlanmak için PC terminalindeki yeni QR kodu okutun.",
+                        )
+                    }
+                    wasConnectedPreviously = false
+                }
+
+                ConnectionStateKind.ERROR -> {
+                    if (wasConnectedPreviously) {
+                        notifications.notifyConnectionError(
+                            "Bağlantı Koptu",
+                            health.detail ?: "Köprü sunucusuna ulaşılamıyor.",
+                        )
+                        wasConnectedPreviously = false
+                    }
+                    scheduleReconnect()
+                }
+
+                else -> {
+                    // TOKEN_REQUIRED, OFFLINE, CHECKING, RECONNECTING handled directly
+                }
+            }
+        }
+    }
+
+    private fun startHeartbeatLoop() {
+        heartbeatJob?.cancel()
+        heartbeatJob = viewModelScope.launch {
+            while (true) {
+                delay(20_000L)
+                if (!networkMonitor.isOnline.value) continue
+                val snapshot = _uiState.value
+                if (snapshot.connectionStatus.kind != ConnectionStateKind.CONNECTED) continue
+                if (_isChatScrolling.value) {
+                    _isChatScrolling.first { !it }
+                }
+
+                val health = api.checkHealth(snapshot.baseUrl, snapshot.bridgeToken)
+                when (health.kind) {
+                    ConnectionStateKind.CONNECTED -> {
+                        _uiState.update { state ->
+                            if (state.connectionStatus.kind == ConnectionStateKind.CONNECTED) {
+                                state.copy(connectionStatus = health)
+                            } else {
+                                state
+                            }
+                        }
+                        refreshAgentStatusInternal(
+                            snapshot.baseUrl,
+                            snapshot.bridgeToken,
+                            snapshot.selectedWindow?.pid,
+                        )
+                    }
+
+                    ConnectionStateKind.EXPIRED_SESSION -> {
+                        wasConnectedPreviously = false
+                        _uiState.update { it.copy(connectionStatus = health) }
+                        notifications.notifyConnectionError(
+                            "Oturum Süresi Doldu",
+                            "Güvenlik nedeniyle oturum sonlandı. QR ile tekrar bağlanın.",
+                        )
+                    }
+
+                    ConnectionStateKind.TOKEN_REQUIRED -> {
+                        wasConnectedPreviously = false
+                        _uiState.update { it.copy(connectionStatus = health) }
+                    }
+
+                    ConnectionStateKind.ERROR -> {
+                        if (wasConnectedPreviously) {
+                            notifications.notifyConnectionError(
+                                "Bağlantı Koptu",
+                                health.detail ?: "Köprü sunucusuna ulaşılamıyor.",
+                            )
+                            wasConnectedPreviously = false
+                        }
+                        _uiState.update { it.copy(connectionStatus = health) }
+                        scheduleReconnect()
+                    }
+
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun scheduleReconnect() {
+        if (reconnectJob?.isActive == true) return
+        if (!networkMonitor.isOnline.value) return
+        reconnectJob = viewModelScope.launch {
+            var attempt = 1
+            while (attempt <= 12) {
+                if (!networkMonitor.isOnline.value) break
+                val delayMs = ConnectionReliability.computeBackoffWithJitterMs(attempt)
+                _uiState.update { state ->
+                    if (state.connectionStatus.kind == ConnectionStateKind.CONNECTED ||
+                        state.connectionStatus.kind == ConnectionStateKind.EXPIRED_SESSION ||
+                        state.connectionStatus.kind == ConnectionStateKind.TOKEN_REQUIRED
+                    ) {
+                        state
+                    } else {
+                        state.copy(
+                            connectionStatus = ConnectionStatus(
+                                kind = ConnectionStateKind.RECONNECTING,
+                                label = "Yeniden bağlanıyor ($attempt)",
+                                detail = "${delayMs / 1000.0} sn içinde köprüye tekrar bağlanılıyor...",
+                            ),
+                        )
+                    }
+                }
+                delay(delayMs)
+                if (!networkMonitor.isOnline.value) break
+                val snapshot = _uiState.value
+                val health = api.checkHealth(snapshot.baseUrl, snapshot.bridgeToken)
+                if (health.kind == ConnectionStateKind.CONNECTED) {
+                    testConnectionAndRefresh(silent = true)
+                    break
+                }
+                if (health.kind == ConnectionStateKind.EXPIRED_SESSION ||
+                    health.kind == ConnectionStateKind.TOKEN_REQUIRED
+                ) {
+                    _uiState.update { it.copy(connectionStatus = health) }
+                    break
+                }
+                attempt += 1
             }
         }
     }
@@ -1345,6 +1596,18 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 if (result is PendingApprovalResult.Success) {
                     _pendingApproval.value = result.pending
+                    if (result.pending.hasPending) {
+                        val signature = "${result.pending.title.orEmpty()}|${result.pending.commandPreview.orEmpty()}"
+                        if (signature != lastNotifiedApprovalTitle) {
+                            lastNotifiedApprovalTitle = signature
+                            notifications.notifyPendingApproval(
+                                result.pending.title ?: "Onay Bekleniyor",
+                                result.pending.commandPreview,
+                            )
+                        }
+                    } else {
+                        lastNotifiedApprovalTitle = null
+                    }
                 }
             }
         }
@@ -1754,6 +2017,198 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 delay(120L)
+            }
+        }
+    }
+
+    fun setBiometricEnabled(enabled: Boolean) {
+        storage.biometricEnabled = enabled
+        _biometricEnabled.value = enabled
+    }
+
+    fun showSecurityBlockedFeedback(title: String, message: String) {
+        _uiState.update {
+            it.copy(
+                feedback = DispatchFeedback(
+                    isSuccess = false,
+                    title = title,
+                    message = message,
+                ),
+            )
+        }
+    }
+
+    fun stopGeneration() {
+        val state = _uiState.value
+        if (state.connectionStatus.kind != ConnectionStateKind.CONNECTED) return
+        viewModelScope.launch {
+            _isStoppingGeneration.value = true
+            when (
+                val result = api.stopGeneration(
+                    baseUrl = state.baseUrl,
+                    token = state.bridgeToken,
+                    processId = state.selectedWindow?.pid,
+                )
+            ) {
+                is StopGenerationResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isPollingReplies = false,
+                            pollingSecondsRemaining = 0,
+                            feedback = DispatchFeedback(
+                                isSuccess = result.ok,
+                                title = if (result.ok) "Üretim Durduruldu" else "Durdurulamadı",
+                                message = result.error ?: "Aktif yanıt durdurma komutu gönderildi.",
+                            ),
+                        )
+                    }
+                    refreshAgentStatusInternal(state.baseUrl, state.bridgeToken, state.selectedWindow?.pid)
+                }
+
+                StopGenerationResult.Unauthorized -> {
+                    _uiState.update {
+                        it.copy(
+                            feedback = DispatchFeedback(
+                                isSuccess = false,
+                                title = "Yetkisiz İstek (401)",
+                                message = "Üretimi durdurmak için tokeni doğrulayın.",
+                            ),
+                        )
+                    }
+                }
+
+                is StopGenerationResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            feedback = DispatchFeedback(
+                                isSuccess = false,
+                                title = "Durdurma Hatası",
+                                message = result.message,
+                            ),
+                        )
+                    }
+                }
+            }
+            _isStoppingGeneration.value = false
+        }
+    }
+
+    fun refreshAgentStatus() {
+        val state = _uiState.value
+        viewModelScope.launch {
+            refreshAgentStatusInternal(state.baseUrl, state.bridgeToken, state.selectedWindow?.pid)
+        }
+    }
+
+    private suspend fun refreshAgentStatusInternal(
+        baseUrl: String,
+        token: String,
+        processId: Int? = _uiState.value.selectedWindow?.pid,
+    ) {
+        val result = api.fetchAgentStatus(baseUrl, token, processId)
+        if (result is AgentStatusResult.Success) {
+            val next = result.status
+            if ((lastKnownAgentState == "working" || lastKnownAgentState == "waiting_approval") &&
+                next.state == "completed"
+            ) {
+                notifications.notifyTaskCompleted(
+                    next.latestTaskTitle ?: next.activeConversationTitle ?: "Ajan görevi tamamlandı",
+                )
+            }
+            lastKnownAgentState = next.state
+            _agentStatus.value = next
+        }
+    }
+
+    fun refreshGitStatus() {
+        val state = _uiState.value
+        viewModelScope.launch {
+            refreshGitStatusInternal(state.baseUrl, state.bridgeToken)
+        }
+    }
+
+    private suspend fun refreshGitStatusInternal(baseUrl: String, token: String) {
+        _isLoadingGit.value = true
+        val result = api.fetchGitStatus(baseUrl, token)
+        if (result is GitStatusResult.Success) {
+            _gitStatus.value = result.info
+        }
+        _isLoadingGit.value = false
+    }
+
+    fun loadGitDiff(filePath: String? = null) {
+        val state = _uiState.value
+        viewModelScope.launch {
+            _isLoadingGit.value = true
+            when (val result = api.fetchGitDiff(state.baseUrl, state.bridgeToken, filePath)) {
+                is GitDiffResult.Success -> _gitDiff.value = result.info
+                GitDiffResult.Unauthorized -> _gitDiff.value = GitDiffInfo(diff = "Yetkilendirme hatası (401).")
+                is GitDiffResult.Error -> _gitDiff.value = GitDiffInfo(diff = result.message)
+            }
+            _isLoadingGit.value = false
+        }
+    }
+
+    fun clearGitDiff() {
+        _gitDiff.value = null
+    }
+
+    fun refreshTaskHistory() {
+        val state = _uiState.value
+        viewModelScope.launch {
+            refreshTaskHistoryInternal(state.baseUrl, state.bridgeToken)
+        }
+    }
+
+    private suspend fun refreshTaskHistoryInternal(baseUrl: String, token: String) {
+        val result = api.fetchTaskHistory(baseUrl, token)
+        if (result is TaskHistoryResult.Success) {
+            _taskHistory.value = result.tasks
+        }
+    }
+
+    fun refreshSessions() {
+        val state = _uiState.value
+        viewModelScope.launch {
+            when (val result = api.fetchSessions(state.baseUrl, state.bridgeToken)) {
+                is SessionsResult.Success -> {
+                    _sessions.value = result.sessions
+                    _currentSessionId.value = result.currentSessionId
+                }
+
+                else -> Unit
+            }
+        }
+    }
+
+    fun revokeSession(sessionId: String) {
+        val state = _uiState.value
+        viewModelScope.launch {
+            when (val result = api.revokeSession(state.baseUrl, state.bridgeToken, sessionId)) {
+                is SessionsResult.Success -> {
+                    _sessions.value = result.sessions
+                    if (sessionId == _currentSessionId.value) {
+                        testConnectionAndRefresh()
+                    }
+                }
+
+                SessionsResult.Unauthorized -> {
+                    showSecurityBlockedFeedback("Yetkisiz İstek (401)", "Oturum iptal edilemedi.")
+                }
+
+                is SessionsResult.Error -> {
+                    showSecurityBlockedFeedback("Oturum İptal Hatası", result.message)
+                }
+            }
+        }
+    }
+
+    fun refreshBridgeLogs() {
+        val state = _uiState.value
+        viewModelScope.launch {
+            val result = api.fetchBridgeLogs(state.baseUrl, state.bridgeToken)
+            if (result is BridgeLogsResult.Success) {
+                _bridgeLogs.value = result.entries
             }
         }
     }

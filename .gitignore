@@ -3,7 +3,9 @@
 .env.*
 !.env.example
 .zenith-token
+.zenith-sessions.json
 .zenith-uploads/
+release-out/
 tasks/
 
 # Node / TypeScript
@@ -20,11 +22,13 @@ dist/
 *.jks
 *.keystore
 key.properties
+keystore.properties
 
 # Android Studio / Gradle / IDEs
 android-remote/local.properties
 android-remote/.gradle/
 android-remote/app/build/
+android-remote/app/release/
 android-remote/build/
 android-remote/.idea/
 android-remote/.kotlin/

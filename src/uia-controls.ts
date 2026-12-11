@@ -4,6 +4,7 @@ import { unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { serializeUiaTask } from "./uia-queue.js";
 import { EXCLUDED_PROCESS_NAMES } from "./windows.js";
 
 const execFileAsync = promisify(execFile);
@@ -933,43 +934,45 @@ export async function invokeApprovalAction(input: {
     };
   }
 
-  try {
-    const { stdout } = await runUiaPowerShellScript(INVOKE_APPROVAL_ACTION_SCRIPT, {
-      label: "approval-action",
-      timeout: 8_000,
-      env: {
-        ...process.env,
-        AG_UIA_PID: input.processId && input.processId > 0 ? String(input.processId) : "",
-        AG_ACTION_LABEL: input.actionLabel?.trim() ?? "",
-        AG_ACTION_ID: input.actionId?.trim() ?? "",
-      },
-    });
-    const parsed = JSON.parse(stdout.trim() || "{}") as {
-      ok?: boolean;
-      clickedLabel?: string;
-      error?: string;
-    };
-    const updatedPending = await detectPendingApproval(input.processId, { force: true });
-    return {
-      ok: Boolean(parsed.ok),
-      clickedLabel:
-        typeof parsed.clickedLabel === "string" && parsed.clickedLabel.trim()
-          ? parsed.clickedLabel.trim()
-          : undefined,
-      error:
-        typeof parsed.error === "string" && parsed.error.trim()
-          ? parsed.error.trim()
-          : undefined,
-      pendingApproval: updatedPending,
-    };
-  } catch (error) {
-    const updatedPending = await detectPendingApproval(input.processId, { force: true });
-    return {
-      ok: false,
-      error: error instanceof Error ? error.message : "Failed to invoke approval action.",
-      pendingApproval: updatedPending,
-    };
-  }
+  return serializeUiaTask("approval-action", async () => {
+    try {
+      const { stdout } = await runUiaPowerShellScript(INVOKE_APPROVAL_ACTION_SCRIPT, {
+        label: "approval-action",
+        timeout: 8_000,
+        env: {
+          ...process.env,
+          AG_UIA_PID: input.processId && input.processId > 0 ? String(input.processId) : "",
+          AG_ACTION_LABEL: input.actionLabel?.trim() ?? "",
+          AG_ACTION_ID: input.actionId?.trim() ?? "",
+        },
+      });
+      const parsed = JSON.parse(stdout.trim() || "{}") as {
+        ok?: boolean;
+        clickedLabel?: string;
+        error?: string;
+      };
+      const updatedPending = await detectPendingApproval(input.processId, { force: true });
+      return {
+        ok: Boolean(parsed.ok),
+        clickedLabel:
+          typeof parsed.clickedLabel === "string" && parsed.clickedLabel.trim()
+            ? parsed.clickedLabel.trim()
+            : undefined,
+        error:
+          typeof parsed.error === "string" && parsed.error.trim()
+            ? parsed.error.trim()
+            : undefined,
+        pendingApproval: updatedPending,
+      };
+    } catch (error) {
+      const updatedPending = await detectPendingApproval(input.processId, { force: true });
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : "Failed to invoke approval action.",
+        pendingApproval: updatedPending,
+      };
+    }
+  }, 12_000);
 }
 
 export async function getComposerState(
@@ -1064,63 +1067,65 @@ export async function setComposerModel(
   }
 
   cachedComposerEntry = null;
-  try {
-    const { stdout } = await runUiaPowerShellScript(SELECT_COMPOSER_OPTION_SCRIPT, {
-      label: "set-model",
-      timeout: 8_000,
-      env: {
-        ...process.env,
-        AG_UIA_PID: processId && processId > 0 ? String(processId) : "",
-        AG_OPTION_KIND: "model",
-        AG_OPTION_VALUE: cleanModel,
-      },
-    });
-    const parsed = JSON.parse(stdout.trim() || "{}") as {
-      ok?: boolean;
-      selected?: string;
-      error?: string;
-      diagnostics?: string[];
-    };
-
-    if (parsed.diagnostics && parsed.diagnostics.length > 0 && !parsed.ok) {
-      console.error(`[uia:set-model] diagnostics: ${parsed.diagnostics.join(" | ")}`);
-    }
-
-    if (parsed.ok) {
-      const chosen =
-        typeof parsed.selected === "string" && parsed.selected.trim()
-          ? parsed.selected.trim()
-          : cleanModel;
-      const mergedModels = [chosen, ...lastConfirmedComposerState.availableModels].filter(
-        (item, idx, arr) =>
-          arr.findIndex((other) => other.toLowerCase() === item.toLowerCase()) === idx,
-      );
-      lastConfirmedComposerState = {
-        ...lastConfirmedComposerState,
-        currentModel: chosen,
-        availableModels: mergedModels,
-        detectedFromWindow: true,
+  return serializeUiaTask("set-model", async () => {
+    try {
+      const { stdout } = await runUiaPowerShellScript(SELECT_COMPOSER_OPTION_SCRIPT, {
+        label: "set-model",
+        timeout: 8_000,
+        env: {
+          ...process.env,
+          AG_UIA_PID: processId && processId > 0 ? String(processId) : "",
+          AG_OPTION_KIND: "model",
+          AG_OPTION_VALUE: cleanModel,
+        },
+      });
+      const parsed = JSON.parse(stdout.trim() || "{}") as {
+        ok?: boolean;
+        selected?: string;
+        error?: string;
+        diagnostics?: string[];
       };
-      cachedComposerEntry = {
-        key: processId && processId > 0 ? String(processId) : "default",
-        expiresAt: Date.now() + COMPOSER_STATE_TTL_MS,
+
+      if (parsed.diagnostics && parsed.diagnostics.length > 0 && !parsed.ok) {
+        console.error(`[uia:set-model] diagnostics: ${parsed.diagnostics.join(" | ")}`);
+      }
+
+      if (parsed.ok) {
+        const chosen =
+          typeof parsed.selected === "string" && parsed.selected.trim()
+            ? parsed.selected.trim()
+            : cleanModel;
+        const mergedModels = [chosen, ...lastConfirmedComposerState.availableModels].filter(
+          (item, idx, arr) =>
+            arr.findIndex((other) => other.toLowerCase() === item.toLowerCase()) === idx,
+        );
+        lastConfirmedComposerState = {
+          ...lastConfirmedComposerState,
+          currentModel: chosen,
+          availableModels: mergedModels,
+          detectedFromWindow: true,
+        };
+        cachedComposerEntry = {
+          key: processId && processId > 0 ? String(processId) : "default",
+          expiresAt: Date.now() + COMPOSER_STATE_TTL_MS,
+          state: lastConfirmedComposerState,
+        };
+        return { ok: true, state: lastConfirmedComposerState };
+      }
+
+      return {
+        ok: false,
         state: lastConfirmedComposerState,
+        error: parsed.error || `Model '${cleanModel}' seçilemedi.`,
       };
-      return { ok: true, state: lastConfirmedComposerState };
+    } catch (error) {
+      return {
+        ok: false,
+        state: lastConfirmedComposerState,
+        error: error instanceof Error ? error.message : "Failed to switch model.",
+      };
     }
-
-    return {
-      ok: false,
-      state: lastConfirmedComposerState,
-      error: parsed.error || `Model '${cleanModel}' seçilemedi.`,
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      state: lastConfirmedComposerState,
-      error: error instanceof Error ? error.message : "Failed to switch model.",
-    };
-  }
+  }, 12_000);
 }
 
 export async function setPermissionMode(
@@ -1136,53 +1141,147 @@ export async function setPermissionMode(
   }
 
   cachedComposerEntry = null;
-  try {
-    const { stdout } = await runUiaPowerShellScript(SELECT_COMPOSER_OPTION_SCRIPT, {
-      label: "set-mode",
-      timeout: 8_000,
-      env: {
-        ...process.env,
-        AG_UIA_PID: processId && processId > 0 ? String(processId) : "",
-        AG_OPTION_KIND: "mode",
-        AG_OPTION_VALUE: mode,
-      },
-    });
-    const parsed = JSON.parse(stdout.trim() || "{}") as {
-      ok?: boolean;
-      selected?: string;
-      error?: string;
-      diagnostics?: string[];
-    };
-
-    if (parsed.diagnostics && parsed.diagnostics.length > 0 && !parsed.ok) {
-      console.error(`[uia:set-mode] diagnostics: ${parsed.diagnostics.join(" | ")}`);
-    }
-
-    if (parsed.ok) {
-      const resolved = normalizePermissionMode(parsed.selected) ?? mode;
-      lastConfirmedComposerState = {
-        ...lastConfirmedComposerState,
-        permissionMode: resolved,
-        detectedFromWindow: true,
+  return serializeUiaTask("set-permission-mode", async () => {
+    try {
+      const { stdout } = await runUiaPowerShellScript(SELECT_COMPOSER_OPTION_SCRIPT, {
+        label: "set-mode",
+        timeout: 8_000,
+        env: {
+          ...process.env,
+          AG_UIA_PID: processId && processId > 0 ? String(processId) : "",
+          AG_OPTION_KIND: "mode",
+          AG_OPTION_VALUE: mode,
+        },
+      });
+      const parsed = JSON.parse(stdout.trim() || "{}") as {
+        ok?: boolean;
+        selected?: string;
+        error?: string;
+        diagnostics?: string[];
       };
-      cachedComposerEntry = {
-        key: processId && processId > 0 ? String(processId) : "default",
-        expiresAt: Date.now() + COMPOSER_STATE_TTL_MS,
+
+      if (parsed.diagnostics && parsed.diagnostics.length > 0 && !parsed.ok) {
+        console.error(`[uia:set-mode] diagnostics: ${parsed.diagnostics.join(" | ")}`);
+      }
+
+      if (parsed.ok) {
+        const resolved = normalizePermissionMode(parsed.selected) ?? mode;
+        lastConfirmedComposerState = {
+          ...lastConfirmedComposerState,
+          permissionMode: resolved,
+          detectedFromWindow: true,
+        };
+        cachedComposerEntry = {
+          key: processId && processId > 0 ? String(processId) : "default",
+          expiresAt: Date.now() + COMPOSER_STATE_TTL_MS,
+          state: lastConfirmedComposerState,
+        };
+        return { ok: true, state: lastConfirmedComposerState };
+      }
+
+      return {
+        ok: false,
         state: lastConfirmedComposerState,
+        error: parsed.error || `İzin modu '${mode}' seçilemedi.`,
       };
-      return { ok: true, state: lastConfirmedComposerState };
+    } catch (error) {
+      return {
+        ok: false,
+        state: lastConfirmedComposerState,
+        error: error instanceof Error ? error.message : "Failed to switch permission mode.",
+      };
     }
+  }, 12_000);
+}
 
+const STOP_GENERATION_SCRIPT = `${UIA_SHARED_PREAMBLE}
+$hwnd = Resolve-AntigravityTargetWindow $env:AG_UIA_PID
+if ($hwnd -eq [IntPtr]::Zero) {
+    @{ ok = $false; error = 'Açık Antigravity penceresi bulunamadı.' } | ConvertTo-Json -Compress
+    exit 0
+}
+
+Focus-AntigravityWindow $hwnd
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+if ($null -eq $root) {
+    @{ ok = $false; error = 'Antigravity UI ağacına erişilemedi.' } | ConvertTo-Json -Compress
+    exit 0
+}
+
+$winRect = $root.Current.BoundingRectangle
+$composerMinY = $winRect.Bottom - 320.0
+
+$btnCondition = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Button
+)
+$buttons = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCondition)
+
+$matchedStop = $null
+foreach ($btn in $buttons) {
+    try {
+        if (-not $btn.Current.IsEnabled -or $btn.Current.IsOffscreen) { continue }
+        $r = $btn.Current.BoundingRectangle
+        if ($r.IsEmpty -or $r.Top -lt $composerMinY) { continue }
+        $label = Get-UiaElementLabel $btn
+        if ($label -imatch '^(Stop|Cancel|Durdur)(\\s+(generating|generation|run|agent))?$') {
+            $matchedStop = $btn
+            break
+        }
+    } catch {}
+}
+
+if ($null -eq $matchedStop) {
+    @{ ok = $false; error = 'Aktif üretim durdurma (Stop) butonu bulunamadı.' } | ConvertTo-Json -Compress
+    exit 0
+}
+
+$clicked = Invoke-UiaElement $matchedStop
+Start-Sleep -Milliseconds 150
+@{ ok = $clicked; clickedLabel = (Get-UiaElementLabel $matchedStop) } | ConvertTo-Json -Compress
+`;
+
+export async function stopActiveGeneration(
+  processId?: number,
+): Promise<{ ok: boolean; clickedLabel?: string; error?: string }> {
+  if (process.platform !== "win32") {
     return {
       ok: false,
-      state: lastConfirmedComposerState,
-      error: parsed.error || `İzin modu '${mode}' seçilemedi.`,
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      state: lastConfirmedComposerState,
-      error: error instanceof Error ? error.message : "Failed to switch permission mode.",
+      error: "Window automation is only supported on Windows.",
     };
   }
+
+  return serializeUiaTask("stop-generation", async () => {
+    try {
+      const { stdout } = await runUiaPowerShellScript(STOP_GENERATION_SCRIPT, {
+        label: "stop-generation",
+        timeout: 6_000,
+        env: {
+          ...process.env,
+          AG_UIA_PID: processId && processId > 0 ? String(processId) : "",
+        },
+      });
+      const parsed = JSON.parse(stdout.trim() || "{}") as {
+        ok?: boolean;
+        clickedLabel?: string;
+        error?: string;
+      };
+      return {
+        ok: Boolean(parsed.ok),
+        clickedLabel:
+          typeof parsed.clickedLabel === "string" && parsed.clickedLabel.trim()
+            ? parsed.clickedLabel.trim()
+            : undefined,
+        error:
+          typeof parsed.error === "string" && parsed.error.trim()
+            ? parsed.error.trim()
+            : undefined,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : "Failed to stop generation.",
+      };
+    }
+  }, 10_000);
 }

@@ -41,6 +41,7 @@ export function assertNoSymlinkInChain(
 
   const segments = relative.split(path.sep).filter(Boolean);
   let cursor = resolvedRoot;
+  const safeRoot = getSafeCanonicalRoot(resolvedRoot);
 
   for (let i = 0; i < segments.length; i += 1) {
     cursor = path.join(cursor, segments[i]);
@@ -49,6 +50,10 @@ export function assertNoSymlinkInChain(
       const stat = lstatSync(cursor);
       if (stat.isSymbolicLink()) {
         throw new ForbiddenPathError(`Forbidden: symbolic link not allowed (${segments[i]})`);
+      }
+      const realSegment = realpathSync(cursor);
+      if (!isInsideCanonicalRoot(realSegment, safeRoot)) {
+        throw new ForbiddenPathError(`Forbidden: junction or link escapes root (${segments[i]})`);
       }
     } catch (error) {
       if (error instanceof ForbiddenPathError) {

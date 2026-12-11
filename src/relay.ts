@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { request as httpRequest } from "node:http";
 
 export interface RelayClientOptions {
@@ -13,7 +14,8 @@ export interface RelayClientHandle {
 }
 
 interface RelayRequestEnvelope {
-  requestId: string;
+  requestId?: string;
+  type?: string;
   method?: string;
   path?: string;
   headers?: Record<string, string | string[]>;
@@ -43,11 +45,16 @@ const WS_OPEN = 1;
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
 
-function buildRelayWebSocketUrl(
-  rawRelayUrl: string,
-  deviceId: string,
-  secret?: string,
-): string {
+function isLoopbackHost(hostname: string): boolean {
+  const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return clean === "127.0.0.1" || clean === "::1" || clean === "localhost";
+}
+
+/**
+ * Builds the sanitized WebSocket URL for the relay server with zero secrets in query parameters
+ * and enforces WSS outside explicit local development overrides.
+ */
+export function buildRelayWebSocketUrl(rawRelayUrl: string): string {
   let normalized = rawRelayUrl.trim();
   if (/^https:\/\//i.test(normalized)) {
     normalized = `wss://${normalized.slice("https://".length)}`;
@@ -58,14 +65,22 @@ function buildRelayWebSocketUrl(
   }
 
   const parsed = new URL(normalized);
+  const allowInsecureLocalWs =
+    process.env.ALLOW_INSECURE_LOCAL_WS?.trim().toLowerCase() === "true";
+  const isProduction =
+    process.env.NODE_ENV?.trim().toLowerCase() === "production";
+
+  if (parsed.protocol === "ws:") {
+    if (isProduction || (!isLoopbackHost(parsed.hostname) && !allowInsecureLocalWs)) {
+      throw new Error(
+        `Insecure ws:// relay URL rejected for host "${parsed.hostname}". Use wss:// or set ALLOW_INSECURE_LOCAL_WS=true for local loopback testing.`,
+      );
+    }
+  }
+
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
   parsed.pathname = cleanPath.endsWith("/ws") ? cleanPath : `${cleanPath}/ws`;
-  parsed.searchParams.set("deviceId", deviceId);
-  if (secret?.trim()) {
-    parsed.searchParams.set("secret", secret.trim());
-  } else {
-    parsed.searchParams.delete("secret");
-  }
+  parsed.search = "";
   return parsed.toString();
 }
 
@@ -76,9 +91,10 @@ function forwardLocalHttp(
 ): Promise<{ status: number; headers: Record<string, string>; body: string }> {
   return new Promise((resolve) => {
     const method = (envelope.method || "GET").toUpperCase();
-    const rawPath = typeof envelope.path === "string" && envelope.path.startsWith("/")
-      ? envelope.path
-      : `/${envelope.path || ""}`;
+    const rawPath =
+      typeof envelope.path === "string" && envelope.path.startsWith("/")
+        ? envelope.path
+        : `/${envelope.path || ""}`;
 
     const forwardHeaders: Record<string, string> = {};
     if (envelope.headers && typeof envelope.headers === "object") {
@@ -161,24 +177,33 @@ function forwardLocalHttp(
   });
 }
 
+function computeJitteredBackoff(baseMs: number): number {
+  const jitterFactor = 0.75 + Math.random() * 0.5; // +/- 25%
+  return Math.round(baseMs * jitterFactor);
+}
+
 /**
- * Connects outbound to the HTTP-over-WebSocket relay server and forwards incoming requests locally.
+ * Connects outbound to the HTTP-over-WebSocket relay server using first-frame authentication
+ * and forwards incoming requests locally.
  */
 export function startRelayClient(options: RelayClientOptions): RelayClientHandle {
   const WebSocketImpl = (globalThis as unknown as { WebSocket?: WebSocketConstructor }).WebSocket;
   if (!WebSocketImpl) {
-    console.error("[relay] Global WebSocket is unavailable in this Node.js runtime (requires Node >= 18/22 with global WebSocket).");
+    console.error(
+      "[relay] Global WebSocket is unavailable in this Node.js runtime (requires Node >= 18/22 with global WebSocket).",
+    );
     return { stop: () => {} };
   }
 
   let wsUrl: string;
   try {
-    wsUrl = buildRelayWebSocketUrl(options.relayUrl, options.deviceId, options.secret);
+    wsUrl = buildRelayWebSocketUrl(options.relayUrl);
   } catch (err) {
     console.error("[relay] Invalid RELAY_URL:", err instanceof Error ? err.message : err);
     return { stop: () => {} };
   }
 
+  const instanceId = randomBytes(8).toString("hex");
   let stopped = false;
   let backoffMs = INITIAL_BACKOFF_MS;
   let reconnectTimer: NodeJS.Timeout | null = null;
@@ -188,13 +213,14 @@ export function startRelayClient(options: RelayClientOptions): RelayClientHandle
     if (stopped || reconnectTimer) {
       return;
     }
-    const waitMs = backoffMs;
+    const waitMs = computeJitteredBackoff(backoffMs);
     backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2);
-    console.warn(`[relay] Reconnecting in ${Math.round(waitMs / 1000)}s...`);
+    console.warn(`[relay] Reconnecting in ${(waitMs / 1000).toFixed(1)}s...`);
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       connect();
     }, waitMs);
+    reconnectTimer.unref();
   };
 
   const connect = () => {
@@ -213,8 +239,21 @@ export function startRelayClient(options: RelayClientOptions): RelayClientHandle
 
     socket.addEventListener("open", () => {
       if (stopped || currentSocket !== socket) return;
-      backoffMs = INITIAL_BACKOFF_MS;
-      console.log(`[relay] Connected as ${options.deviceId}`);
+      try {
+        socket.send(
+          JSON.stringify({
+            type: "auth",
+            deviceId: options.deviceId,
+            instanceId,
+            secret: options.secret?.trim() || "",
+          }),
+        );
+      } catch (err) {
+        console.error(
+          "[relay] Failed to send auth handshake:",
+          err instanceof Error ? err.message : err,
+        );
+      }
     });
 
     socket.addEventListener("message", (event) => {
@@ -233,10 +272,21 @@ export function startRelayClient(options: RelayClientOptions): RelayClientHandle
         return;
       }
 
-      if (!envelope || typeof envelope.requestId !== "string") {
+      if (!envelope || typeof envelope !== "object") {
         return;
       }
 
+      if (envelope.type === "auth_ok") {
+        backoffMs = INITIAL_BACKOFF_MS;
+        console.log(`[relay] Authenticated & connected as ${options.deviceId}`);
+        return;
+      }
+
+      if (typeof envelope.requestId !== "string") {
+        return;
+      }
+
+      const requestId = envelope.requestId;
       void (async () => {
         const result = await forwardLocalHttp(
           options.localHost,
@@ -249,7 +299,7 @@ export function startRelayClient(options: RelayClientOptions): RelayClientHandle
         try {
           socket.send(
             JSON.stringify({
-              requestId: envelope.requestId,
+              requestId,
               status: result.status,
               headers: result.headers,
               body: result.body,
@@ -272,6 +322,11 @@ export function startRelayClient(options: RelayClientOptions): RelayClientHandle
         console.warn(
           `[relay] Disconnected (code: ${event.code ?? "unknown"}${event.reason ? `, reason: ${event.reason}` : ""})`,
         );
+        if (event.code === 4001 || event.code === 4009) {
+          console.error(
+            "[relay] Connection rejected by relay server (auth failed or duplicate deviceId). Check RELAY_SECRET / RELAY_DEVICE_ID.",
+          );
+        }
         scheduleReconnect();
       }
     });

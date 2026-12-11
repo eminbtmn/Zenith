@@ -191,12 +191,17 @@ function main(): void {
     process.on(sig, () => shutdown(0));
   }
 
-  console.log(`[remote] Starting bridge on 0.0.0.0:${bridgePort}...`);
+  const bindHost =
+    process.env.BRIDGE_ALLOW_LAN?.trim().toLowerCase() === "true"
+      ? process.env.BRIDGE_HOST?.trim() || "0.0.0.0"
+      : "127.0.0.1";
+
+  console.log(`[remote] Starting bridge on ${bindHost}:${bridgePort}...`);
   bridgeProc = spawn(process.execPath, [bridgeEntry], {
     stdio: "inherit",
     env: {
       ...process.env,
-      BRIDGE_HOST: "0.0.0.0",
+      BRIDGE_HOST: bindHost,
       BRIDGE_PORT: String(bridgePort),
       BRIDGE_AUTH_TOKEN: bridgeToken,
       BRIDGE_INITIAL_PAIR_CODE: initialPairCode,

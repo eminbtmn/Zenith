@@ -6,6 +6,8 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
+    "lint": "tsc --noEmit",
+    "test": "npm run build && node --test tests/*.test.mjs",
     "start": "node dist/index.js",
     "bridge": "node dist/bridge.js",
     "remote": "node dist/start-remote.js",

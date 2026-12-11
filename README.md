@@ -1,18 +1,21 @@
 # Zenith + Gemini Antigravity MCP
 
-Control your desktop **Gemini Antigravity** sessions remotely from your Android phone (**Zenith**) over Wi-Fi or mobile data — with instant QR pairing, live approval prompts, model/permission switching, workspace file context, image uploads, and voice input.
+Control your desktop **Gemini Antigravity** sessions remotely from your Android phone (**Zenith**) over Wi-Fi or mobile data — engineered with hardware-backed session storage, strict proxy trust boundaries, serialized Windows UI Automation, live agent telemetry, Git diff inspection, and instant single-use QR pairing.
 
 ---
 
 ## Features
 
-- **1-Tap QR Pairing**: Run `Start-Zenith.bat` on Windows to spin up the bridge + an encrypted `trycloudflare.com` tunnel and scan the terminal QR code inside Zenith.
-- **Control Anywhere**: Works over your local Wi-Fi or anywhere on mobile data with zero port forwarding or VPN setup.
-- **Model & Local Permissions Control**: Switch the active Antigravity model and Local Permissions mode (`Request Review`, `Default`, `Auto`, `Turbo`) right from the mobile composer.
-- **Live Pending Approval Banner**: Detects pending Run / Approve / Reject prompts in Antigravity and lets you approve or reject from your phone with one tap.
-- **Workspace Context & Actions (`+`)**: Search PC workspace files/folders (`@path/to/file`) and insert `/` slash commands directly into your prompt.
-- **Phone Image & File Upload**: Pick photos, screenshots, or documents on your phone; Zenith compresses/optimizes images on-device, uploads them to `.zenith-uploads/`, and pastes them straight into Antigravity via clipboard.
-- **Voice Input**: Built-in speech-to-text supporting Turkish (`tr-TR`) and English.
+- **1-Tap Single-Use QR Pairing**: Run `Start-Zenith.bat` on Windows to spin up the loopback-bound bridge (`127.0.0.1:3847`) and an encrypted `trycloudflare.com` tunnel, then scan the single-use `pairCode` QR inside Zenith.
+- **Live Agent Control Center**:
+  - Derived live agent status (`working`, `waiting_approval`, `completed`, `idle`) and one-tap **Stop Generation** (`Durdur`).
+  - Workspace **Git Status & Diff Viewer** (`GET /workspace/git-status`, `GET /workspace/git-diff`).
+  - Persistent **Task History** (`GET /tasks`) and sanitized **Security Audit Log** viewer (`GET /logs`).
+  - **Device Session Management**: Inspect and revoke individual paired mobile sessions (`GET /auth/sessions`, `POST /auth/sessions/:id/revoke`).
+- **Model & Local Permissions Control**: Switch the active Antigravity model and Local Permissions mode (`Request Review`, `Default`) safely from mobile (`Auto` and `Turbo` are disabled remotely by default).
+- **Live Pending Approval Banner & Notifications**: Detects pending Run / Approve / Reject prompts in Antigravity, fires high-priority Android notifications, and supports optional **Biometric Lock** (`BiometricPrompt`) before sensitive actions.
+- **Reliable Connection State Machine**: Detects OS offline/online transitions (`ConnectivityManager`), tracks round-trip latency, monitors session health every 20s, reconnects automatically with exponential backoff + jitter, and uses `Idempotency-Key` protection so dispatches and approvals never replay blindly.
+- **Workspace Context & Media Uploads (`+`)**: Search PC workspace files/folders (`@path/to/file`), insert `/` commands, send voice input (`tr-TR` / `en`), or compress & upload phone screenshots safely to `.zenith-uploads/`.
 - **Obsidian Dark & Clean Light Themes**: High-contrast neutral UI matching Antigravity Desktop with saved theme preference (`Koyu`, `Açık`, `Sistem`).
 - **MCP Stdio Server (`src/index.ts`)**: Exposes `queue_antigravity_task`, `complete_antigravity_task`, and `collect_task_summary` for IDE MCP integration.
 
@@ -22,13 +25,13 @@ Control your desktop **Gemini Antigravity** sessions remotely from your Android 
 
 ### 1. Start the PC Bridge & Tunnel
 
-1. Make sure **Node.js 18+** is installed ([nodejs.org](https://nodejs.org/)).
+1. Make sure **Node.js 22+** (or 18+) is installed ([nodejs.org](https://nodejs.org/)).
 2. Download or clone this repository on your Windows PC.
 3. Double-click **`Start-Zenith.bat`**.
    - Automatically installs npm dependencies and builds `dist/` if needed.
-   - Automatically downloads `cloudflared.exe` (verified against Cloudflare's official GitHub release SHA256 digest) if not already installed.
-   - Generates your own unique per-user auth token in `.zenith-token` (first run) and issues a **single-use 5-minute pairing code** (`pairCode`) in the QR code.
-   - Press **`r` + Enter** anytime in the terminal to revoke the current session token and issue a fresh single-use QR code.
+   - Automatically downloads `cloudflared.exe` verified against Cloudflare's official GitHub Releases SHA256 digest if not already installed.
+   - Starts the HTTP bridge bound to `127.0.0.1` by default, persists SHA-256 hashed sessions in `.zenith-sessions.json` (`0600`), and prints a **single-use 5-minute `pairCode`** QR code.
+   - Press **`r` + Enter** anytime in the terminal to revoke all active sessions and generate a fresh single-use QR code.
 
 ### 2. Install Zenith on Android
 
@@ -55,55 +58,86 @@ Control your desktop **Gemini Antigravity** sessions remotely from your Android 
 
 ---
 
-## Security Architecture
+## Architecture Overview
 
-- **Single-Use QR Pairing & Expiring Sessions**: The terminal QR code embeds only a single-use `pairCode` (5-minute TTL) — **never** the long-lived token. Zenith exchanges it once via `POST /pair/exchange` (burning the code immediately) for a session token (`TOKEN_TTL_HOURS=24` default). Press **`r` + Enter** in the launcher terminal anytime (or call `POST /auth/rotate`) to revoke the active token and print a new QR code.
-- **Per-User Random Token**: When `BRIDGE_TOKEN` / `BRIDGE_AUTH_TOKEN` is unset, the bridge generates a cryptographically random 32-byte hex token using `crypto.randomBytes(32)` and saves it locally to `.zenith-token` (gitignored, mode `0600`), masking tokens (`********`) in terminal logs.
-- **Brute-Force Rate Limiting**: Failed auth and `POST /pair/exchange` requests are tracked per client IP (`CF-Connecting-IP` / `X-Forwarded-For` / socket IP). After **5 failed attempts within 5 minutes**, that IP is blocked with `429 Too Many Requests` (`Retry-After`) for **15 minutes**.
-- **Restricted Remote Permission Modes**: Switching to `Auto` or `Turbo` remotely is blocked (`403 Forbidden`) by default (`ALLOW_REMOTE_UNRESTRICTED_MODES=false`); only `Request Review` and `Default` can be toggled remotely unless explicitly opted in.
-- **Verified Binary Download & APK Checksums**: `scripts/ensure-cloudflared.mjs` verifies the official GitHub Releases SHA256 digest before accepting `cloudflared.exe`, and `npm run checksum:apk` computes the SHA256 checksum for release APKs.
-- **Canonical Realpath & Symlink Sandboxing**: `GET /workspace/tree`, `POST /uploads`, and `POST /windows/dispatch` verify `fs.lstatSync` (rejecting symbolic links) and `fs.realpathSync` prefix containment inside `.zenith-uploads/` or workspace root.
-- **Authenticated Requests & Encrypted Transport**: Every API endpoint (except `POST /pair/exchange` and `/auth/rotate` control handshakes) requires constant-time verification via `Authorization: Bearer <token>` or `x-bridge-token` over an encrypted HTTPS Cloudflare Quick Tunnel.
+```text
+Zenith Android (Kotlin / Compose / Keystore AES-GCM / OkHttp)
+       │  HTTPS + Bearer Session Token + Idempotency-Key
+       ▼
+Cloudflare Quick Tunnel (or optional authenticated WSS Relay)
+       │  127.0.0.1:3847
+       ▼
+PC Bridge (src/bridge.ts)
+  ├── src/routes/auth-routes.ts        # Pair exchange, session list, rotate, revoke
+  ├── src/routes/control-routes.ts     # Windows, chat, dispatch, stop, git, uploads, logs
+  ├── src/security/policy.ts           # Loopback default, proxy trust, payload & MIME caps
+  ├── src/security/rate-limiter.ts     # Trusted-proxy IP resolution & bounded 429 limiter
+  ├── src/security/sessions.ts         # Persistent SHA-256 session store & 5m pair codes
+  ├── src/security/idempotency.ts      # Deduplication for dispatch, approvals, & uploads
+  ├── src/security/audit-log.ts        # Sanitized 200-entry audit ring buffer
+  ├── src/uia-queue.ts                 # Serialized FIFO queue for Windows UI Automation
+  └── src/workspace-status.ts          # Read-only Git status/diff & derived agent status
+```
+
+See [`SECURITY.md`](./SECURITY.md) for the complete security architecture and vulnerability reporting policy.
 
 ---
 
-## Manual & Developer Usage
+## Security Model Highlights
 
-### NPM Scripts
-| Script | Purpose |
-| :--- | :--- |
-| `Start-Zenith.bat` | 1-click Windows launcher (install, build, SHA256-verified `cloudflared.exe`, start tunnel + QR) |
-| `npm run remote` | Start bridge + Cloudflare Tunnel + single-use QR pairing (`r` + Enter to rotate) |
-| `npm run bridge` | Start local HTTP bridge only (`BRIDGE_HOST`:`BRIDGE_PORT`) |
-| `npm run build` | Compile TypeScript (`src/` -> `dist/`) |
-| `npm run checksum:apk` | Print the SHA256 digest of the compiled `Zenith.apk` release build |
-| `npm start` | Run the MCP stdio server (`dist/index.js`) |
-| `npm run setup` | Interactive `.env` setup helper |
-| `npm run configure-ide` | Register `gemini-antigravity-mcp` in your IDE `mcp_config.json` |
+- **Loopback-First Binding**: `bridge.ts` binds to `127.0.0.1` by default (`BRIDGE_ALLOW_LAN=false`). Enable LAN binding only on trusted private Wi-Fi networks when intentionally connecting without a tunnel.
+- **Trusted Proxy Boundaries**: `CF-Connecting-IP` and `X-Forwarded-For` headers are ignored unless the direct TCP peer belongs to `TRUSTED_PROXIES`, blocking rate-limit IP spoofing.
+- **Expiring, Non-Resurrecting Sessions**: Sessions are stored as SHA-256 hashes in `.zenith-sessions.json` (`0600`) with explicit expiration (`TOKEN_TTL_HOURS=24`) and revocation tracking so expired/revoked tokens remain invalid after restarts.
+- **Hardware-Backed Android Storage**: Release builds enforce HTTPS (`android:usesCleartextTraffic="false"`), disable cloud backup (`android:allowBackup="false"`), and encrypt session tokens in Android Keystore (`AES/GCM/NoPadding`).
+- **Restricted Remote Escalation**: Switching to `Auto` or `Turbo` permission modes is rejected remotely (`403`) unless `ALLOW_REMOTE_UNRESTRICTED_MODES=true` is explicitly enabled on the PC.
+- **Workspace & Symlink Containment**: Every file browse, Git path inspection, upload, and attachment dispatch verifies `fs.lstatSync` (no symlinks or junctions escaping root) and canonical `realpath` prefix bounds.
 
-### Environment Variables (`.env`)
-Copy `.env.example` to `.env` only if you want to override defaults:
+---
+
+## Configuration Reference (`.env`)
+
+Copy [`.env.example`](./.env.example) to `.env` if you want to override defaults:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `TARGET_WORKSPACE_PATH` | Current working directory | Workspace scanned for `/workspace/tree` and `.zenith-uploads/` |
-| `BRIDGE_HOST` | `127.0.0.1` | Bind host (`0.0.0.0` when started via `npm run remote`) |
+| `BRIDGE_HOST` | `127.0.0.1` | Bind host (`127.0.0.1` recommended behind Cloudflare Tunnel / relay) |
 | `BRIDGE_PORT` | `3847` | HTTP bridge listen port |
-| `BRIDGE_TOKEN` / `BRIDGE_AUTH_TOKEN` | Auto-generated in `.zenith-token` | Optional explicit bearer token override |
-| `TOKEN_TTL_HOURS` | `24` | Session token validity duration in hours |
-| `ALLOW_REMOTE_UNRESTRICTED_MODES` | `false` | Set to `true` only if you explicitly allow switching to `Auto` / `Turbo` remotely |
+| `BRIDGE_ALLOW_LAN` | `false` | Set `true` only to opt into binding `0.0.0.0` on a local LAN |
+| `TRUSTED_PROXIES` | *(empty)* | Comma-separated direct proxy IPs trusted for forwarded headers |
+| `TRUST_LOOPBACK_PROXY` | `true` | Trust `127.0.0.1` / `::1` when proxying local `cloudflared` or relay requests |
+| `TRUST_CLOUDFLARE_PROXY` | `true` | Honor `CF-Connecting-IP` from trusted proxy peers |
+| `BRIDGE_MAX_CONCURRENT_REQUESTS` | `32` | Maximum simultaneous in-flight HTTP requests |
+| `BRIDGE_TOKEN` | Auto-generated in `.zenith-token` | Optional explicit token override (still tracked by session expiration/revocation) |
+| `TOKEN_TTL_HOURS` | `24` | Paired session token lifetime in hours |
+| `ALLOW_REMOTE_UNRESTRICTED_MODES` | `false` | Set `true` only if you explicitly allow remote switching to `Auto` / `Turbo` |
+| `TARGET_WORKSPACE_PATH` | Current working directory | Workspace scanned for `/workspace/tree`, Git status/diff, and `.zenith-uploads/` |
 | `PROJECTS_MAP` | `{}` | Optional JSON map of `projectName` -> workspace path |
-| `RELAY_URL`, `RELAY_DEVICE_ID`, `RELAY_SECRET` | *(optional)* | Connect to a self-hosted [`relay-server/`](./relay-server) WebSocket relay instead of Quick Tunnel |
+| `RELAY_URL`, `RELAY_DEVICE_ID`, `RELAY_SECRET` | *(optional)* | Optional self-hosted WebSocket relay ([`relay-server/`](./relay-server)) |
 
-### Building the Android App (`android-remote/`)
-See [`android-remote/README.md`](./android-remote/README.md) for full mobile documentation. Open `android-remote/` in **Android Studio** (JDK 17/21), or build a release APK from the command line:
+---
 
-```bash
-cd android-remote
-./gradlew :app:assembleRelease
-```
+## Commands & Verification
 
-The output APK is written to `android-remote/app/build/outputs/apk/release/`.
+| Command | Purpose |
+| :--- | :--- |
+| `Start-Zenith.bat` | 1-click Windows launcher (install, build, SHA256-verified `cloudflared.exe`, tunnel + QR) |
+| `npm run remote` | Start bridge (`127.0.0.1:3847`) + Cloudflare Tunnel + single-use QR pairing (`r` + Enter rotates) |
+| `npm run bridge` | Start local HTTP bridge only (`BRIDGE_HOST`:`BRIDGE_PORT`) |
+| `npm run lint` | TypeScript strict type-checking (`tsc --noEmit`) |
+| `npm run build` | Compile TypeScript (`src/` -> `dist/`) |
+| `npm test` | Build and run Node security, bridge integration, and relay isolation tests (`tests/*.test.mjs`) |
+| `npm run checksum:apk` | Compute and print the SHA256 checksum of the built Android release APK |
+| `npm start` | Run the MCP stdio server (`dist/index.js`) |
+
+---
+
+## Troubleshooting
+
+- **"401 / Oturum süresi doldu" in Zenith**: Session TTL (`24h` default) elapsed or your session was rotated/revoked. Press `r` + Enter in `Start-Zenith.bat` (or restart it) and scan the new QR code.
+- **"429 Çok fazla deneme"**: Triggered after 5 failed auth/pairing attempts within 5 minutes. Wait 15 minutes or restart the local bridge to clear in-memory rate-limit state.
+- **No Antigravity windows found**: Ensure Antigravity Desktop is open and not minimized to a hidden workspace, then tap **Yenile** on the **Pencereler** tab.
+- **Cleartext HTTP error when typing a local IP**: Release builds allow cleartext HTTP only for explicit loopback/debug testing. Use the `https://*.trycloudflare.com` tunnel URL or an HTTPS relay URL.
+- **Relay connection fails with missing secret**: Production `relay-server` refuses to start unless `RELAY_SECRET` is configured (or `RELAY_ALLOW_UNAUTHENTICATED=true` is explicitly set for local-only testing).
 
 ---
 

@@ -4,9 +4,12 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 
 enum class ConnectionStateKind {
+    OFFLINE,
     CHECKING,
+    RECONNECTING,
     CONNECTED,
     TOKEN_REQUIRED,
+    EXPIRED_SESSION,
     ERROR,
 }
 
@@ -17,6 +20,7 @@ data class ConnectionStatus(
     val detail: String? = null,
     val workspacePath: String? = null,
     val healthProjects: List<String> = emptyList(),
+    val latencyMs: Long? = null,
 )
 
 @Immutable
@@ -191,6 +195,8 @@ sealed interface PairExchangeResult {
     data class Success(
         val token: String,
         val expiresAt: String? = null,
+        val sessionId: String? = null,
+        val deviceId: String? = null,
     ) : PairExchangeResult
 
     data class RateLimited(
@@ -199,6 +205,119 @@ sealed interface PairExchangeResult {
     ) : PairExchangeResult
 
     data class Error(val message: String) : PairExchangeResult
+}
+
+@Immutable
+data class AgentActivityStatus(
+    val state: String = "idle",
+    val stateLabel: String = "Hazır",
+    val workspaceName: String = "",
+    val branch: String? = null,
+    val changedFileCount: Int = 0,
+    val activeConversationTitle: String? = null,
+    val latestTaskTitle: String? = null,
+    val latestTaskStatus: String? = null,
+    val checkedAt: String? = null,
+)
+
+@Immutable
+data class ChangedFileItem(
+    val path: String,
+    val status: String,
+)
+
+@Immutable
+data class GitStatusInfo(
+    val isGitRepo: Boolean = false,
+    val workspaceName: String = "",
+    val branch: String? = null,
+    val changedFiles: List<ChangedFileItem> = emptyList(),
+    val stagedCount: Int = 0,
+    val unstagedCount: Int = 0,
+    val untrackedCount: Int = 0,
+)
+
+@Immutable
+data class GitDiffInfo(
+    val isGitRepo: Boolean = false,
+    val filePath: String? = null,
+    val diff: String = "",
+    val truncated: Boolean = false,
+)
+
+@Immutable
+data class TaskHistoryItem(
+    val id: String,
+    val status: String,
+    val projectName: String,
+    val title: String,
+    val createdAt: String,
+    val completedAt: String? = null,
+)
+
+@Immutable
+data class DeviceSessionInfo(
+    val id: String,
+    val deviceId: String,
+    val deviceName: String,
+    val createdAt: String,
+    val expiresAt: String,
+    val lastUsedAt: String,
+    val status: String,
+)
+
+@Immutable
+data class AuditLogEntry(
+    val id: Int,
+    val timestamp: String,
+    val event: String,
+    val ip: String,
+    val method: String? = null,
+    val path: String? = null,
+    val status: Int? = null,
+    val detail: String? = null,
+)
+
+sealed interface AgentStatusResult {
+    data class Success(val status: AgentActivityStatus) : AgentStatusResult
+    data object Unauthorized : AgentStatusResult
+    data class Error(val message: String) : AgentStatusResult
+}
+
+sealed interface StopGenerationResult {
+    data class Success(val ok: Boolean, val clickedLabel: String? = null, val error: String? = null) : StopGenerationResult
+    data object Unauthorized : StopGenerationResult
+    data class Error(val message: String) : StopGenerationResult
+}
+
+sealed interface GitStatusResult {
+    data class Success(val info: GitStatusInfo) : GitStatusResult
+    data object Unauthorized : GitStatusResult
+    data class Error(val message: String) : GitStatusResult
+}
+
+sealed interface GitDiffResult {
+    data class Success(val info: GitDiffInfo) : GitDiffResult
+    data object Unauthorized : GitDiffResult
+    data class Error(val message: String) : GitDiffResult
+}
+
+sealed interface TaskHistoryResult {
+    data class Success(val tasks: List<TaskHistoryItem>) : TaskHistoryResult
+    data object Unauthorized : TaskHistoryResult
+    data class Error(val message: String) : TaskHistoryResult
+}
+
+sealed interface SessionsResult {
+    data class Success(val sessions: List<DeviceSessionInfo>, val currentSessionId: String? = null) : SessionsResult
+    data object Unauthorized : SessionsResult
+    data class Error(val message: String) : SessionsResult
+}
+
+sealed interface BridgeLogsResult {
+    data class Success(val entries: List<AuditLogEntry>) : BridgeLogsResult
+    data object Unauthorized : BridgeLogsResult
+    data class Error(val message: String) : BridgeLogsResult
 }
 
 sealed interface WorkspaceTreeResult {
