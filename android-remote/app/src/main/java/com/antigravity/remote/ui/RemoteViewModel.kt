@@ -21,6 +21,7 @@ import com.antigravity.remote.data.ConversationMessagesResult
 import com.antigravity.remote.data.ConversationSummary
 import com.antigravity.remote.data.ConversationsResult
 import com.antigravity.remote.data.DispatchResult
+import com.antigravity.remote.data.PairExchangeResult
 import com.antigravity.remote.data.PendingApproval
 import com.antigravity.remote.data.PendingApprovalResult
 import com.antigravity.remote.data.PendingAttachmentChip
@@ -353,17 +354,66 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
 
+            val cleanPairCode = json.optString("pairCode", "").trim()
             val cleanToken = json.optString("token", "").trim()
-            storage.baseUrl = cleanUrl
-            storage.bridgeToken = cleanToken
-            _uiState.update {
-                it.copy(
-                    baseUrl = cleanUrl,
-                    bridgeToken = cleanToken,
-                    qrScanError = null,
-                )
+
+            if (cleanPairCode.isNotEmpty()) {
+                storage.baseUrl = cleanUrl
+                _uiState.update {
+                    it.copy(
+                        baseUrl = cleanUrl,
+                        qrScanError = null,
+                        isTestingConnection = true,
+                    )
+                }
+                viewModelScope.launch {
+                    when (val result = api.exchangePairCode(cleanUrl, cleanPairCode)) {
+                        is PairExchangeResult.Success -> {
+                            storage.bridgeToken = result.token
+                            _uiState.update {
+                                it.copy(
+                                    bridgeToken = result.token,
+                                    qrScanError = null,
+                                )
+                            }
+                            testConnectionAndRefresh()
+                        }
+
+                        is PairExchangeResult.RateLimited -> {
+                            _uiState.update {
+                                it.copy(
+                                    isTestingConnection = false,
+                                    qrScanError = result.message,
+                                )
+                            }
+                        }
+
+                        is PairExchangeResult.Error -> {
+                            _uiState.update {
+                                it.copy(
+                                    isTestingConnection = false,
+                                    qrScanError = result.message,
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (cleanToken.isNotEmpty()) {
+                storage.baseUrl = cleanUrl
+                storage.bridgeToken = cleanToken
+                _uiState.update {
+                    it.copy(
+                        baseUrl = cleanUrl,
+                        bridgeToken = cleanToken,
+                        qrScanError = null,
+                    )
+                }
+                testConnectionAndRefresh()
+            } else {
+                _uiState.update {
+                    it.copy(qrScanError = "Geçersiz QR kod: pairCode veya token bulunamadı.")
+                }
             }
-            testConnectionAndRefresh()
         } catch (_: Exception) {
             _uiState.update {
                 it.copy(qrScanError = "Geçersiz QR kod. Beklenen JSON formatı okunamadı.")
@@ -1104,6 +1154,18 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
+                is ComposerUpdateResult.Forbidden -> {
+                    _uiState.update {
+                        it.copy(
+                            feedback = DispatchFeedback(
+                                isSuccess = false,
+                                title = "İşlem Kısıtlı (403)",
+                                message = result.message,
+                            ),
+                        )
+                    }
+                }
+
                 is ComposerUpdateResult.Error -> {
                     _uiState.update {
                         it.copy(
@@ -1154,6 +1216,18 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                                 isSuccess = false,
                                 title = "Token Gerekli (401)",
                                 message = "İzin modunu değiştirmek için Köprü Tokenini kontrol edin.",
+                            ),
+                        )
+                    }
+                }
+
+                is ComposerUpdateResult.Forbidden -> {
+                    _uiState.update {
+                        it.copy(
+                            feedback = DispatchFeedback(
+                                isSuccess = false,
+                                title = "Mod Kısıtlı (403)",
+                                message = result.message,
                             ),
                         )
                     }

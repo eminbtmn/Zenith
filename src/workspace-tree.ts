@@ -1,5 +1,7 @@
+import { lstatSync, realpathSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
+import { getSafeCanonicalRoot, isInsideCanonicalRoot } from "./path-safety.js";
 
 export type WorkspaceTreeTypeFilter = "files" | "folders" | "all";
 
@@ -63,16 +65,8 @@ export async function listWorkspaceTree(
   },
 ): Promise<WorkspaceTreeResult> {
   const resolvedRoot = path.resolve(rootDir);
-  const rootPrefix = resolvedRoot.endsWith(path.sep)
-    ? resolvedRoot
-    : `${resolvedRoot}${path.sep}`;
-  const isInsideWorkspace = (candidatePath: string): boolean => {
-    const resolvedCandidate = path.resolve(candidatePath);
-    if (process.platform === "win32") {
-      return resolvedCandidate.toLowerCase().startsWith(rootPrefix.toLowerCase());
-    }
-    return resolvedCandidate.startsWith(rootPrefix);
-  };
+  const realWorkspaceRoot = realpathSync(resolvedRoot);
+  const safeCanonicalRoot = getSafeCanonicalRoot(realWorkspaceRoot);
   const typeFilter: WorkspaceTreeTypeFilter = options?.type ?? "all";
   const lowerQuery = (options?.query ?? "").trim().toLowerCase();
   const limit = Math.max(1, Math.min(150, options?.limit ?? 50));
@@ -108,7 +102,18 @@ export async function listWorkspaceTree(
 
       const name = dirent.name;
       const childPath = path.resolve(currentDir, name);
-      if (!isInsideWorkspace(childPath)) {
+      let realChild: string;
+      try {
+        const stat = lstatSync(childPath);
+        if (stat.isSymbolicLink()) {
+          continue;
+        }
+        realChild = realpathSync(childPath);
+      } catch {
+        continue;
+      }
+
+      if (!isInsideCanonicalRoot(realChild, safeCanonicalRoot)) {
         continue;
       }
 
@@ -129,7 +134,7 @@ export async function listWorkspaceTree(
             matches.push({ ...item, score });
           }
         }
-        await walk(childPath, relPath.slice(0, -1), depth + 1);
+        await walk(realChild, relPath.slice(0, -1), depth + 1);
       } else if (dirent.isFile()) {
         visited++;
         if (typeFilter === "files" || typeFilter === "all") {
@@ -148,7 +153,7 @@ export async function listWorkspaceTree(
     }
   }
 
-  await walk(resolvedRoot, "", 0);
+  await walk(realWorkspaceRoot, "", 0);
 
   matches.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;

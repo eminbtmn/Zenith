@@ -1,11 +1,17 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import qrcode from "qrcode-terminal";
 import { loadDotEnv } from "./queue.js";
-import { resolveOrCreateBridgeToken } from "./token.js";
+import {
+  generatePairCode,
+  generateSessionToken,
+  resolveOrCreateBridgeToken,
+} from "./token.js";
 
 const TUNNEL_URL_REGEX = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/i;
 
@@ -35,6 +41,79 @@ function resolveCloudflaredBinary(): string {
   }
 
   return "cloudflared";
+}
+
+function printPairingQr(tunnelUrl: string, pairCode: string): void {
+  const pairingPayload = JSON.stringify({
+    url: tunnelUrl,
+    pairCode,
+  });
+
+  console.log("\n==================================================");
+  console.log("  Zenith QR Pairing Ready (Single-Use, 5m TTL)");
+  console.log("==================================================\n");
+  qrcode.generate(pairingPayload, { small: true });
+  console.log(`\nURL: ${tunnelUrl}`);
+  console.log("Auth: Single-use pairing code embedded (session token protected)");
+  console.log("Commands: press 'r' + Enter to revoke token & issue new QR | Ctrl+C to stop.\n");
+}
+
+function requestBridgeRotate(
+  port: number,
+  controlSecret: string,
+): Promise<{ pairCode: string; expiresAt: string; pairExpiresAt: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/auth/rotate",
+        method: "POST",
+        headers: {
+          "x-bridge-control-secret": controlSecret,
+          "Content-Length": "0",
+        },
+        timeout: 5_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+            reject(new Error(`HTTP ${res.statusCode ?? "unknown"}: ${text}`));
+            return;
+          }
+          try {
+            const parsed = JSON.parse(text) as {
+              pairCode?: string;
+              expiresAt?: string;
+              pairExpiresAt?: string;
+            };
+            if (!parsed.pairCode) {
+              reject(new Error("Missing pairCode in rotation response"));
+              return;
+            }
+            resolve({
+              pairCode: parsed.pairCode,
+              expiresAt: parsed.expiresAt ?? "",
+              pairExpiresAt: parsed.pairExpiresAt ?? "",
+            });
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error("Rotation request timed out"));
+    });
+    req.on("error", reject);
+    req.end();
+  });
 }
 
 function main(): void {
@@ -68,11 +147,16 @@ function main(): void {
     process.exit(1);
   }
 
+  const initialPairCode = generatePairCode();
+  const controlSecret = generateSessionToken();
   const cloudflaredBin = resolveCloudflaredBinary();
+
   let shuttingDown = false;
   let qrPrinted = false;
+  let currentTunnelUrl: string | null = null;
   let bridgeProc: ChildProcess | null = null;
   let cloudflaredProc: ChildProcess | null = null;
+  let rl: readline.Interface | null = null;
 
   const terminateChild = (child: ChildProcess | null) => {
     if (!child || child.killed || child.exitCode !== null) {
@@ -93,6 +177,11 @@ function main(): void {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log("\n[remote] Shutting down bridge and cloudflared tunnel...");
+    try {
+      rl?.close();
+    } catch {
+      // Ignore readline close error
+    }
     terminateChild(cloudflaredProc);
     terminateChild(bridgeProc);
     setTimeout(() => process.exit(exitCode), 250).unref();
@@ -109,7 +198,9 @@ function main(): void {
       ...process.env,
       BRIDGE_HOST: "0.0.0.0",
       BRIDGE_PORT: String(bridgePort),
-      ...(bridgeToken ? { BRIDGE_AUTH_TOKEN: bridgeToken } : {}),
+      BRIDGE_AUTH_TOKEN: bridgeToken,
+      BRIDGE_INITIAL_PAIR_CODE: initialPairCode,
+      BRIDGE_CONTROL_SECRET: controlSecret,
     },
   });
 
@@ -143,19 +234,8 @@ function main(): void {
     if (!match?.[0]) return;
 
     qrPrinted = true;
-    const tunnelUrl = match[0].replace(/\/+$/, "");
-    const pairingPayload = JSON.stringify({
-      url: tunnelUrl,
-      token: bridgeToken,
-    });
-
-    console.log("\n==================================================");
-    console.log("  Zenith QR Pairing Ready — Scan in Zenith App");
-    console.log("==================================================\n");
-    qrcode.generate(pairingPayload, { small: true });
-    console.log(`\nURL: ${tunnelUrl}`);
-    console.log("Token: ******** (embedded in QR code)");
-    console.log("\nPress Ctrl+C to stop the bridge and tunnel.\n");
+    currentTunnelUrl = match[0].replace(/\/+$/, "");
+    printPairingQr(currentTunnelUrl, initialPairCode);
   };
 
   cloudflaredProc.stdout?.on("data", handleTunnelOutput);
@@ -165,7 +245,7 @@ function main(): void {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT") {
       console.error(
-        `[remote] cloudflared not found (checked PATH and ${path.join(os.homedir(), "cloudflared.exe")}). Install cloudflared and try again.`,
+        `[remote] cloudflared not found (checked PATH and ${path.join(os.homedir(), "cloudflared.exe")}). Run Start-Zenith.bat or node scripts/ensure-cloudflared.mjs.`,
       );
     } else {
       console.error("[remote] Failed to start cloudflared:", err.message);
@@ -179,6 +259,34 @@ function main(): void {
       shutdown(code ?? 1);
     }
   });
+
+  if (process.stdin) {
+    rl = readline.createInterface({
+      input: process.stdin,
+      terminal: Boolean(process.stdin.isTTY),
+    });
+    rl.on("line", async (line) => {
+      if (shuttingDown) return;
+      const cmd = line.trim().toLowerCase();
+      if (cmd !== "r" && cmd !== "rotate") {
+        return;
+      }
+      if (!currentTunnelUrl) {
+        console.log("[remote] Tunnel URL not ready yet; please wait before rotating.");
+        return;
+      }
+      try {
+        console.log("[remote] Revoking active session token and generating a fresh QR code...");
+        const rotated = await requestBridgeRotate(bridgePort, controlSecret);
+        printPairingQr(currentTunnelUrl, rotated.pairCode);
+      } catch (err) {
+        console.error(
+          "[remote] Failed to rotate token:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    });
+  }
 }
 
 main();

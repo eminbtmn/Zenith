@@ -44,35 +44,17 @@ if errorlevel 1 (
 )
 
 :check_cloudflared
-if exist "%~dp0cloudflared.exe" goto :launch_remote
-where cloudflared >nul 2>&1
-if not errorlevel 1 goto :launch_remote
-if exist "%USERPROFILE%\cloudflared.exe" goto :launch_remote
-
-echo [Zenith] cloudflared.exe not found. Downloading latest release...
-where curl.exe >nul 2>&1
+echo [Zenith] Verifying cloudflared binary ^(SHA256 checked on download^)...
+node scripts\ensure-cloudflared.mjs
 if errorlevel 1 (
-    echo [ERROR] curl.exe is not available. Please download cloudflared-windows-amd64.exe
-    echo manually from https://github.com/cloudflare/cloudflared/releases and place it
-    echo in this folder as cloudflared.exe.
-    pause
-    exit /b 1
-)
-
-curl.exe -fsSL -o "%~dp0cloudflared.exe" "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
-if errorlevel 1 (
-    if exist "%~dp0cloudflared.exe" del /f /q "%~dp0cloudflared.exe" >nul 2>&1
     echo.
-    echo [ERROR] Failed to download cloudflared.exe.
-    echo Check your internet connection or place cloudflared.exe in this folder manually.
+    echo [ERROR] cloudflared setup/verification failed.
     pause
     exit /b 1
 )
-echo [Zenith] cloudflared.exe downloaded successfully.
-echo.
 
 :launch_remote
-echo [Zenith] Starting bridge, Cloudflare Tunnel, and pairing QR...
+echo [Zenith] Starting bridge, Cloudflare Tunnel, and single-use pairing QR...
 echo.
 call npm run remote
 if errorlevel 1 (

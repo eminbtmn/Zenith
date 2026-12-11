@@ -1,4 +1,5 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import {
   createServer,
@@ -15,8 +16,18 @@ import {
   queueTask,
   type RuntimeConfig,
 } from "./queue.js";
+import {
+  assertCanonicalPathInsideRoot,
+  ForbiddenPathError,
+} from "./path-safety.js";
 import { startRelayClient, type RelayClientHandle } from "./relay.js";
-import { resolveOrCreateBridgeToken } from "./token.js";
+import {
+  AuthRateLimiter,
+  BridgeAuthManager,
+  getClientIp,
+  isLoopbackIp,
+  resolveOrCreateBridgeToken,
+} from "./token.js";
 import {
   dispatchToAntigravityWindow,
   extractConversationKeyword,
@@ -141,7 +152,12 @@ if (!Number.isInteger(BRIDGE_PORT) || BRIDGE_PORT < 0 || BRIDGE_PORT > 65535) {
 }
 
 const resolvedToken = resolveOrCreateBridgeToken();
-const BRIDGE_AUTH_TOKEN = resolvedToken.token;
+const authManager = new BridgeAuthManager({
+  initialToken: resolvedToken.token,
+  initialPairCode: process.env.BRIDGE_INITIAL_PAIR_CODE?.trim() || undefined,
+  controlSecret: process.env.BRIDGE_CONTROL_SECRET?.trim() || undefined,
+});
+const rateLimiter = new AuthRateLimiter();
 const RELAY_URL = process.env.RELAY_URL?.trim() || "";
 const RELAY_DEVICE_ID =
   process.env.RELAY_DEVICE_ID?.trim() || os.hostname().trim() || "zenith-pc";
@@ -178,26 +194,30 @@ function extractRequestToken(req: IncomingMessage): string | null {
   return null;
 }
 
-/**
- * Verifies request authorization against BRIDGE_AUTH_TOKEN using constant-time comparison.
- */
-function isAuthorized(req: IncomingMessage, expectedToken: string): boolean {
-  if (!expectedToken) {
-    return false;
+function extractControlSecret(req: IncomingMessage): string | null {
+  const header = req.headers["x-bridge-control-secret"];
+  if (typeof header === "string" && header.trim()) {
+    return header.trim();
   }
-
-  const provided = extractRequestToken(req);
-  if (!provided) {
-    return false;
+  if (Array.isArray(header) && header[0]?.trim()) {
+    return header[0].trim();
   }
+  return null;
+}
 
-  const expectedBuf = Buffer.from(expectedToken, "utf8");
-  const providedBuf = Buffer.from(provided, "utf8");
-  if (expectedBuf.length !== providedBuf.length) {
-    return false;
-  }
-
-  return timingSafeEqual(expectedBuf, providedBuf);
+function sendRateLimitedResponse(res: ServerResponse, req: IncomingMessage, retryAfterSec: number): void {
+  sendJson(
+    req,
+    res,
+    429,
+    {
+      ok: false,
+      code: "RATE_LIMITED",
+      error: `Too many failed authentication attempts. Try again in ${retryAfterSec} seconds.`,
+      retryAfterSeconds: retryAfterSec,
+    },
+    { extraHeaders: { "Retry-After": String(retryAfterSec) } },
+  );
 }
 
 /**
@@ -909,7 +929,9 @@ const UploadRequestSchema = z.object({
   dataBase64: z.string().trim().min(1, "dataBase64 is required"),
 });
 
-class ForbiddenPathError extends Error {}
+const PairExchangeSchema = z.object({
+  pairCode: z.string().trim().min(1, "pairCode is required"),
+});
 
 const BLOCKED_UPLOAD_EXTENSIONS = new Set([
   ".exe",
@@ -988,18 +1010,6 @@ function getZenithUploadsDir(workspacePath: string): string {
   return path.resolve(workspacePath, ".zenith-uploads");
 }
 
-function isWithinDirectory(candidatePath: string, directoryPath: string): boolean {
-  const resolvedCandidate = path.resolve(candidatePath);
-  const resolvedDir = path.resolve(directoryPath);
-  const prefix = resolvedDir.endsWith(path.sep)
-    ? resolvedDir
-    : `${resolvedDir}${path.sep}`;
-  if (process.platform === "win32") {
-    return resolvedCandidate.toLowerCase().startsWith(prefix.toLowerCase());
-  }
-  return resolvedCandidate.startsWith(prefix);
-}
-
 function sanitizeUploadFilename(rawName: string): string {
   const base = path.basename(rawName.trim()) || "upload";
   const cleaned = base.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
@@ -1012,6 +1022,9 @@ async function resolveValidatedUploadAttachments(
 ): Promise<DispatchAttachment[]> {
   if (!rawAttachments || rawAttachments.length === 0) return [];
   const uploadsRoot = getZenithUploadsDir(workspacePath);
+  if (!existsSync(uploadsRoot)) {
+    throw new ForbiddenPathError("Forbidden attachment: uploads directory does not exist");
+  }
   const resolved: DispatchAttachment[] = [];
 
   for (const item of rawAttachments) {
@@ -1021,15 +1034,27 @@ async function resolveValidatedUploadAttachments(
     const candidate = path.isAbsolute(item.path)
       ? path.resolve(item.path)
       : path.resolve(workspacePath, item.path);
-    if (!isWithinDirectory(candidate, uploadsRoot)) {
+
+    let safePath: string;
+    try {
+      safePath = assertCanonicalPathInsideRoot(candidate, uploadsRoot, { mustExist: true });
+    } catch (error) {
+      if (error instanceof ForbiddenPathError) {
+        throw error;
+      }
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        throw new Error(`Attachment file not found: ${item.path}`);
+      }
       throw new ForbiddenPathError(`Forbidden attachment path outside .zenith-uploads: ${item.path}`);
     }
-    const info = await stat(candidate).catch(() => null);
+
+    const info = await stat(safePath).catch(() => null);
     if (!info || !info.isFile()) {
       throw new Error(`Attachment file not found: ${item.path}`);
     }
     resolved.push({
-      path: candidate,
+      path: safePath,
       mimeType: item.mimeType,
     });
   }
@@ -1138,6 +1163,135 @@ const server = createServer(async (req, res) => {
     const parsedUrl = new URL(req.url ?? "/", "http://localhost");
     const pathname = parsedUrl.pathname;
 
+    const clientIp = getClientIp(req);
+
+    if (pathname === "/pair/exchange") {
+      if (method !== "POST") {
+        sendJson(req, res, 405, { error: "Method not allowed" }, { extraHeaders: { Allow: "POST" } });
+        return;
+      }
+
+      const preCheck = rateLimiter.checkBlocked(clientIp);
+      if (preCheck.blocked) {
+        sendRateLimitedResponse(res, req, preCheck.retryAfterSec);
+        return;
+      }
+
+      let rawBody: string;
+      try {
+        rawBody = await readRequestBody(req);
+      } catch (error) {
+        if (error instanceof PayloadTooLargeError) {
+          sendJson(req, res, 413, { ok: false, error: error.message });
+          return;
+        }
+        throw error;
+      }
+
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(rawBody);
+      } catch {
+        const failState = rateLimiter.recordFailure(clientIp);
+        if (failState.blocked) {
+          sendRateLimitedResponse(res, req, failState.retryAfterSec);
+          return;
+        }
+        sendJson(req, res, 400, { ok: false, error: "Invalid JSON request body" });
+        return;
+      }
+
+      const validation = PairExchangeSchema.safeParse(parsedJson);
+      if (!validation.success) {
+        const failState = rateLimiter.recordFailure(clientIp);
+        if (failState.blocked) {
+          sendRateLimitedResponse(res, req, failState.retryAfterSec);
+          return;
+        }
+        sendJson(req, res, 400, {
+          ok: false,
+          error: validation.error.issues.map((i) => i.message).join("; "),
+        });
+        return;
+      }
+
+      const outcome = authManager.exchangePairCode(validation.data.pairCode);
+      if (!outcome.ok) {
+        const failState = rateLimiter.recordFailure(clientIp);
+        if (failState.blocked) {
+          sendRateLimitedResponse(res, req, failState.retryAfterSec);
+          return;
+        }
+        const errorMsg =
+          outcome.reason === "expired"
+            ? "Eşleştirme kodu süresi doldu (5 dk). PC'den yeni QR kod üretin ('r' + Enter)."
+            : outcome.reason === "missing"
+              ? "Aktif eşleştirme kodu yok veya daha önce kullanıldı. PC'den yeni QR kod üretin."
+              : "Geçersiz eşleştirme kodu.";
+        sendJson(req, res, 401, {
+          ok: false,
+          code: outcome.reason === "expired" ? "PAIR_EXPIRED" : "PAIR_INVALID",
+          error: errorMsg,
+        });
+        return;
+      }
+
+      rateLimiter.recordSuccess(clientIp);
+      console.log("[bridge] Pairing code exchanged for session token (code burned).");
+      sendJson(req, res, 200, {
+        ok: true,
+        token: outcome.token,
+        expiresAt: outcome.expiresAt,
+      });
+      return;
+    }
+
+    if (pathname === "/auth/rotate") {
+      if (method !== "POST") {
+        sendJson(req, res, 405, { error: "Method not allowed" }, { extraHeaders: { Allow: "POST" } });
+        return;
+      }
+
+      const preCheck = rateLimiter.checkBlocked(clientIp);
+      if (preCheck.blocked) {
+        sendRateLimitedResponse(res, req, preCheck.retryAfterSec);
+        return;
+      }
+
+      const socketIp = (req.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+      const hasValidSessionToken = authManager.verifyToken(extractRequestToken(req)).ok;
+      const hasValidLocalControl =
+        isLoopbackIp(socketIp) && authManager.verifyControlSecret(extractControlSecret(req));
+
+      if (!hasValidSessionToken && !hasValidLocalControl) {
+        const failState = rateLimiter.recordFailure(clientIp);
+        if (failState.blocked) {
+          sendRateLimitedResponse(res, req, failState.retryAfterSec);
+          return;
+        }
+        sendJson(
+          req,
+          res,
+          401,
+          { error: "Unauthorized" },
+          { extraHeaders: { "WWW-Authenticate": 'Bearer realm="gemini-antigravity-mcp"' } },
+        );
+        return;
+      }
+
+      rateLimiter.recordSuccess(clientIp);
+      const rotated = authManager.rotate();
+      console.log("[bridge] Token rotated; old token revoked and new single-use pair code issued (TTL: 5m).");
+      sendJson(req, res, 200, {
+        ok: true,
+        token: rotated.token,
+        expiresAt: rotated.expiresAt,
+        pairCode: rotated.pairCode,
+        pairExpiresAt: rotated.pairExpiresAt,
+      });
+      return;
+    }
+
     if (pathname === "/") {
       if (method !== "GET") {
         sendJson(req, res, 405, { error: "Method not allowed" }, { extraHeaders: { Allow: "GET" } });
@@ -1148,16 +1302,35 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    if (!isAuthorized(req, BRIDGE_AUTH_TOKEN)) {
+    const preCheck = rateLimiter.checkBlocked(clientIp);
+    if (preCheck.blocked) {
+      sendRateLimitedResponse(res, req, preCheck.retryAfterSec);
+      return;
+    }
+
+    const authCheck = authManager.verifyToken(extractRequestToken(req));
+    if (!authCheck.ok) {
+      const failState = rateLimiter.recordFailure(clientIp);
+      if (failState.blocked) {
+        sendRateLimitedResponse(res, req, failState.retryAfterSec);
+        return;
+      }
       sendJson(
         req,
         res,
         401,
-        { error: "Unauthorized" },
+        {
+          error: authCheck.expired
+            ? "Token expired. Pair again or rotate token."
+            : "Unauthorized",
+          code: authCheck.expired ? "TOKEN_EXPIRED" : "UNAUTHORIZED",
+        },
         { extraHeaders: { "WWW-Authenticate": 'Bearer realm="gemini-antigravity-mcp"' } },
       );
       return;
     }
+
+    rateLimiter.recordSuccess(clientIp);
 
     if (pathname === "/health") {
       if (method !== "GET") {
@@ -1743,6 +1916,21 @@ const server = createServer(async (req, res) => {
         return;
       }
 
+      const allowUnrestricted =
+        process.env.ALLOW_REMOTE_UNRESTRICTED_MODES?.trim().toLowerCase() === "true";
+      if (
+        (validation.data.mode === "Auto" || validation.data.mode === "Turbo") &&
+        !allowUnrestricted
+      ) {
+        sendJson(req, res, 403, {
+          ok: false,
+          code: "REMOTE_MODE_DISABLED",
+          error:
+            "Auto and Turbo modes are disabled remotely by default. Set ALLOW_REMOTE_UNRESTRICTED_MODES=true in .env to allow.",
+        });
+        return;
+      }
+
       const outcome = await setPermissionMode(
         validation.data.mode,
         parsePositiveInt(validation.data.processId),
@@ -1841,9 +2029,18 @@ const server = createServer(async (req, res) => {
       const sanitized = sanitizeUploadFilename(filename);
       const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const savedName = `${id}_${sanitized}`;
-      const targetPath = path.resolve(uploadsDir, savedName);
-      if (!isWithinDirectory(targetPath, uploadsDir)) {
-        sendJson(req, res, 403, { ok: false, error: "Forbidden: path outside uploads directory" });
+      let targetPath: string;
+      try {
+        targetPath = assertCanonicalPathInsideRoot(
+          path.join(uploadsDir, savedName),
+          uploadsDir,
+          { mustExist: false },
+        );
+      } catch (err) {
+        sendJson(req, res, 403, {
+          ok: false,
+          error: err instanceof Error ? err.message : "Forbidden: path outside uploads directory",
+        });
         return;
       }
       await writeFile(targetPath, buffer);

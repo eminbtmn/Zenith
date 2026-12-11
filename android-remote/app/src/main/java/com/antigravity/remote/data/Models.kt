@@ -182,8 +182,23 @@ sealed interface ComposerUpdateResult {
         val error: String? = null,
     ) : ComposerUpdateResult
 
+    data class Forbidden(val message: String) : ComposerUpdateResult
     data object Unauthorized : ComposerUpdateResult
     data class Error(val message: String) : ComposerUpdateResult
+}
+
+sealed interface PairExchangeResult {
+    data class Success(
+        val token: String,
+        val expiresAt: String? = null,
+    ) : PairExchangeResult
+
+    data class RateLimited(
+        val retryAfterSeconds: Int,
+        val message: String,
+    ) : PairExchangeResult
+
+    data class Error(val message: String) : PairExchangeResult
 }
 
 sealed interface WorkspaceTreeResult {

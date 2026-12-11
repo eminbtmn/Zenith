@@ -11,6 +11,7 @@
     "remote": "node dist/start-remote.js",
     "setup": "node scripts/setup.mjs",
     "configure-ide": "node scripts/configure-ide.mjs",
+    "checksum:apk": "node scripts/checksum-apk.mjs",
     "quickstart": "node scripts/setup.mjs && npm run bridge"
   },
   "keywords": [

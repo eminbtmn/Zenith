@@ -924,6 +924,64 @@ class BridgeApiClient {
         },
     )
 
+    suspend fun exchangePairCode(
+        baseUrl: String,
+        pairCode: String,
+    ): PairExchangeResult = withContext(Dispatchers.IO) {
+        val cleanCode = pairCode.trim()
+        if (cleanCode.isEmpty()) {
+            return@withContext PairExchangeResult.Error("Geçersiz eşleştirme kodu.")
+        }
+
+        val normalizedUrl = normalizeBaseUrl(baseUrl)
+            ?: return@withContext PairExchangeResult.Error("Geçersiz sunucu adresi.")
+
+        val payload = JSONObject().apply {
+            put("pairCode", cleanCode)
+        }
+
+        val request = Request.Builder()
+            .url("$normalizedUrl/pair/exchange")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                when {
+                    response.code == 429 -> {
+                        val retryHeader = response.header("Retry-After")?.toIntOrNull()
+                        val json = parseJsonObject(bodyText)
+                        val retrySec = retryHeader ?: json?.optInt("retryAfterSeconds", 900) ?: 900
+                        val msg = extractServerError(bodyText)
+                            ?: "Çok fazla başarısız deneme. Lütfen $retrySec sn sonra tekrar deneyin."
+                        PairExchangeResult.RateLimited(retrySec, msg)
+                    }
+
+                    !response.isSuccessful -> {
+                        PairExchangeResult.Error(
+                            extractServerError(bodyText)
+                                ?: "Eşleştirme başarısız (HTTP ${response.code}).",
+                        )
+                    }
+
+                    else -> {
+                        val json = parseJsonObject(bodyText)
+                        val token = json.optNonNullString("token")
+                        val expiresAt = json.optNonNullString("expiresAt")
+                        if (token == null) {
+                            PairExchangeResult.Error("Sunucu geçersiz oturum anahtarı döndürdü.")
+                        } else {
+                            PairExchangeResult.Success(token = token, expiresAt = expiresAt)
+                        }
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            PairExchangeResult.Error(formatNetworkError(e))
+        }
+    }
+
     suspend fun setPermissionMode(
         baseUrl: String,
         token: String,
@@ -961,6 +1019,9 @@ class BridgeApiClient {
                 val bodyText = response.body?.string().orEmpty()
                 when {
                     response.code == 401 -> ComposerUpdateResult.Unauthorized
+                    response.code == 403 -> ComposerUpdateResult.Forbidden(
+                        "Bu mod güvenlik nedeniyle varsayılan olarak kapalı. PC'deki .env dosyasından açabilirsiniz.",
+                    )
                     !response.isSuccessful && response.code != 409 -> ComposerUpdateResult.Error(
                         extractServerError(bodyText)
                             ?: "Ayar güncellenemedi (HTTP ${response.code}).",
