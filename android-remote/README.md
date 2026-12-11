@@ -1,21 +1,37 @@
-# Antigravity Uzaktan (Android)
+# Zenith — Android Remote Client for Antigravity
 
-Kotlin ve Jetpack Compose ile geliştirilmiş yerel ağ (LAN) uzaktan kontrol Android uygulaması.
+Native Kotlin & Jetpack Compose Android app for controlling desktop **Gemini Antigravity** sessions from anywhere — built to pair in one scan with the PC bridge in the [root repository](../README.md).
 
-## Özellikler
+## Features
 
-- **Bağlantı & Token Ayarları**: `baseUrl` (örn. `http://<PC-IP>:3847` veya QR ile alınan tünel adresi) ve `bridgeToken` değerlerini cihazda `SharedPreferences` içinde kalıcı olarak saklar; `GET /health` ile bağlantıyı test eder (`Bağlandı`, `Token gerekli`, `Bağlantı hatası`).
-- **Açık Pencereler & Gönderim**: `GET /windows` ile açık Antigravity pencerelerini başlık ve PID bilgisiyle listeler, `GET /projects` ile proje önerilerini getirir, `POST /windows/dispatch` ile talimatı hedef pencereye gönderir. Sunucuda `/windows/dispatch` yoksa otomatik olarak `POST /tasks` kuyruğuna geri düşer.
-- **Yerel HTTP Desteği**: `INTERNET` izni, `usesCleartextTraffic="true"` ve `network_security_config.xml` ile yerel ağdaki `http://192.168.x.x:3847` isteklerine izin verir.
+- **Cloudflare Tunnel + 1-Scan QR Pairing**: Scan the QR code printed by `Start-Zenith.bat` (`npm run remote`) to auto-configure your encrypted tunnel URL and private token over Wi-Fi or mobile data.
+- **Obsidian Dark & Clean Light Themes**: Minimalist, high-contrast neutral UI matching Antigravity Desktop, with persisted theme switcher (`Koyu`, `Açık`, `Sistem`).
+- **Model & Local Permissions Switchers**: Switch the active AI model and Local Permissions mode (`Request Review`, `Default`, `Auto`, `Turbo`) directly from the mobile composer.
+- **Live Approval & Reject Cards**: Detects pending Antigravity Run / Approve / Reject confirmation prompts in real time and executes your decision remotely with one tap.
+- **Native Chat History & Fast Scrolling**: Browse conversations and read formatted Markdown replies with collapsible long blocks, syntax-styled code cards, and gzip + ETag caching.
+- **Workspace Context (`+`) & Slash Actions**: Search PC workspace files and folders (`@path/to/file`) or insert `/` commands straight into your prompt.
+- **Voice Input**: Built-in speech-to-text supporting Turkish (`tr-TR`) and English.
+- **Phone Image & File Uploads**: Pick screenshots, photos, or documents on your phone; images are resized/compressed on-device (`ImageDecoder` / `BitmapFactory`), uploaded securely to `.zenith-uploads/`, and pasted directly into the Antigravity composer via clipboard.
+- **Privacy by Design**: Requests only `INTERNET` and `RECORD_AUDIO` permissions, sets `android:allowBackup="false"` so saved tokens are excluded from cloud backup, and contains zero hardcoded server URLs or credentials.
 
-## Android Studio ile Açma ve Telefona Kurma
+## Quick Install (APK from GitHub Releases)
 
-1. **Android Studio** içinde **File > Open...** seçerek `android-remote` klasörünü açın.
-2. Android Studio, `gradle/wrapper/gradle-wrapper.properties` üzerinden Gradle 8.7 kurulumunu otomatik indirip projeyi senkronize edecektir.
-3. Telefonunuzda **Geliştirici Seçenekleri > USB Hata Ayıklama** veya **Kablosuz Hata Ayıklama (Wireless Debugging)** özelliğini açıp cihazı seçin ve **Run (Shift+F10)** ile yükleyin.
+1. **Start the PC Bridge**: Download/clone the [main repository](../README.md) on your Windows PC and double-click **`Start-Zenith.bat`**.
+2. **Install `Zenith.apk`**: Download **`Zenith.apk`** from the latest [GitHub Releases](../../../releases) page and install it on your Android device (allow installs from unknown sources if prompted).
+3. **Scan QR Code**: Open **Zenith**, go to the **Bağlantı** tab, tap **QR ile Bağlan**, and scan the QR code in the PC terminal.
 
-## Bilgisayar Tarafı (`bridge.ts`) Notları
+> **Using local LAN instead of Cloudflare Tunnel?** You can also enter your PC's local address (e.g. `http://<PC-IP>:3847`) and the token from your local `.zenith-token` file manually in the **Bağlantı** tab.
 
-- Telefonun yerel ağdan bilgisayara erişebilmesi için köprü sunucusunu LAN arayüzünde çalıştırın (ör. `.env` içinde `BRIDGE_HOST=0.0.0.0`, `BRIDGE_PORT=3847`, güçlü bir `BRIDGE_AUTH_TOKEN`).
-- Windows Güvenlik Duvarı engellerse `3847` TCP portuna yerel ağ (Private network) için gelen kuralı ekleyin.
-- Sunucuda henüz `/windows` veya `/windows/dispatch` uç noktaları yoksa uygulama bunu bildirir ve talimatları otomatik olarak `POST /tasks` kuyruğuna ekler.
+## Building from Source
+
+For contributors or custom builds:
+
+1. Open the `android-remote/` folder in **Android Studio** (JDK 17 or JDK 21) and let Gradle 8.7 sync automatically.
+2. Connect an Android device over USB or Wireless Debugging and click **Run**, or build a release APK from the command line:
+
+```bash
+cd android-remote
+./gradlew :app:assembleRelease
+```
+
+The release APK will be output to `android-remote/app/build/outputs/apk/release/`.

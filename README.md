@@ -30,7 +30,7 @@ Control your desktop **Gemini Antigravity** sessions remotely from your Android 
    - Opens an encrypted Cloudflare Tunnel and displays your pairing **QR code** in the terminal.
 
 ### 2. Install Zenith on Android
-1. Download **`Zenith.apk`** from the latest [GitHub Releases](../../releases) page.
+1. Download **`Zenith.apk`** from the latest [GitHub Releases](../../releases) page (see [`android-remote/README.md`](./android-remote/README.md) for app details and source builds).
 2. Open the APK on your Android device and allow installation from your browser/file manager if prompted.
 
 ### 3. Scan & Connect
@@ -76,7 +76,7 @@ Copy `.env.example` to `.env` only if you want to override defaults:
 | `RELAY_URL`, `RELAY_DEVICE_ID`, `RELAY_SECRET` | *(optional)* | Connect to a self-hosted [`relay-server/`](./relay-server) WebSocket relay instead of Quick Tunnel |
 
 ### Building the Android App (`android-remote/`)
-Open the `android-remote/` directory in **Android Studio** (JDK 17/21), or build a release APK from the command line:
+See [`android-remote/README.md`](./android-remote/README.md) for full mobile documentation. Open `android-remote/` in **Android Studio** (JDK 17/21), or build a release APK from the command line:
 
 ```bash
 cd android-remote
