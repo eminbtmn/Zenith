@@ -14,11 +14,11 @@ Native Kotlin & Jetpack Compose Android app for controlling desktop **Gemini Ant
 - **Phone Image & File Uploads**: Pick screenshots, photos, or documents on your phone; images are resized/compressed on-device (`ImageDecoder` / `BitmapFactory`), uploaded securely to `.zenith-uploads/`, and pasted directly into the Antigravity composer via clipboard.
 - **Privacy by Design**: Requests only `INTERNET` and `RECORD_AUDIO` permissions, sets `android:allowBackup="false"` so saved tokens are excluded from cloud backup, and contains zero hardcoded server URLs or credentials.
 
-## Quick Install (APK from GitHub Releases)
+## Quick Install (`Zenith.apk` from GitHub Releases)
 
-1. **Start the PC Bridge**: Download/clone the [main repository](../README.md) on your Windows PC and double-click **`Start-Zenith.bat`**.
-2. **Install `Zenith.apk`**: Download **`Zenith.apk`** from the latest [GitHub Releases](../../../releases) page and install it on your Android device (allow installs from unknown sources if prompted).
-3. **Scan QR Code**: Open **Zenith**, go to the **Bağlantı** tab, tap **QR ile Bağlan**, and scan the QR code in the PC terminal.
+1. **Start the PC Bridge**: Download or clone the [main repository](../README.md) on your Windows PC and double-click **`Start-Zenith.bat`**.
+2. **Install `Zenith.apk`**: Download **`Zenith.apk`** from [GitHub Releases](https://github.com/eminbtmn/Zenith/releases/latest) and install it on your Android device (allow installs from unknown sources if prompted).
+3. **Scan QR Code**: Open **Zenith**, go to the **Bağlantı** (Connection) tab, tap **QR ile Bağlan**, and scan the QR code printed in the PC terminal.
 
 > **Using local LAN instead of Cloudflare Tunnel?** You can also enter your PC's local address (e.g. `http://<PC-IP>:3847`) and the token from your local `.zenith-token` file manually in the **Bağlantı** tab.
 

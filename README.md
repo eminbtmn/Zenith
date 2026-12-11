@@ -21,6 +21,7 @@ Control your desktop **Gemini Antigravity** sessions remotely from your Android 
 ## Quick Start (3 Steps)
 
 ### 1. Start the PC Bridge & Tunnel
+
 1. Make sure **Node.js 18+** is installed ([nodejs.org](https://nodejs.org/)).
 2. Download or clone this repository on your Windows PC.
 3. Double-click **`Start-Zenith.bat`**.
@@ -30,10 +31,12 @@ Control your desktop **Gemini Antigravity** sessions remotely from your Android 
    - Opens an encrypted Cloudflare Tunnel and displays your pairing **QR code** in the terminal.
 
 ### 2. Install Zenith on Android
-1. Download **`Zenith.apk`** from the latest [GitHub Releases](../../releases) page (see [`android-remote/README.md`](./android-remote/README.md) for app details and source builds).
-2. Open the APK on your Android device and allow installation from your browser/file manager if prompted.
+
+1. Download **`Zenith.apk`** from the latest [GitHub Releases](https://github.com/eminbtmn/Zenith/releases/latest) page (see [`android-remote/README.md`](./android-remote/README.md) for app details and source builds).
+2. Open **`Zenith.apk`** on your Android device and allow installation from your browser/file manager if prompted.
 
 ### 3. Scan & Connect
+
 1. Open **Zenith** and go to the **Bağlantı** tab.
 2. Tap **QR ile Bağlan** and scan the QR code displayed in the `Start-Zenith.bat` terminal.
 3. Select your open Antigravity window/conversation and send prompts, approvals, voice notes, or screenshots remotely.
