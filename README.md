@@ -48,6 +48,11 @@ Control your desktop **Gemini Antigravity** sessions remotely from your Android 
 2. Tap **QR ile Bağlan** and scan the QR code displayed in the `Start-Zenith.bat` terminal.
 3. Select your open Antigravity window/conversation and send prompts, approvals, voice notes, or screenshots remotely.
 
+### Reconnecting After Restart
+
+- Closing the `Start-Zenith.bat` terminal stops the local bridge and Cloudflare Tunnel. Keep the terminal minimized (`_`) while using Zenith remotely.
+- When you reopen `Start-Zenith.bat`, Cloudflare Quick Tunnel generates a fresh temporary HTTPS URL and pairing QR code—simply tap **QR ile Bağlan** in Zenith and scan the new code to reconnect (existing installation and dependencies are reused, so startup takes only a few seconds).
+
 ---
 
 ## Security Architecture
