@@ -1,0 +1,32 @@
+# Secrets & local state
+.env
+.env.*
+!.env.example
+.zenith-token
+.zenith-uploads/
+tasks/
+
+# Node / TypeScript
+node_modules/
+relay-server/node_modules/
+dist/
+*.log
+.DS_Store
+
+# Binaries & signing artifacts
+*.exe
+*.apk
+*.aab
+*.jks
+*.keystore
+key.properties
+
+# Android Studio / Gradle / IDEs
+android-remote/local.properties
+android-remote/.gradle/
+android-remote/app/build/
+android-remote/build/
+android-remote/.idea/
+android-remote/.kotlin/
+.idea/
+.vscode/
